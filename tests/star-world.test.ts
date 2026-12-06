@@ -1,6 +1,6 @@
 import { FreeCamera, NullEngine, Quaternion, Scene, TransformNode, Vector3, VertexBuffer, type Mesh } from "@babylonjs/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { loadStarCatalogue, type StarCatalogue } from "../src/stars.js";
 import { createSkyRuntime, type SkyRuntime } from "../src/babylon/index.js";

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { ATMOSPHERE } from "./atmosphere.js";
 import {
-  MERCATOR_MAX_LAT_DEG, NIGHT_RADIANCE_CLIP, NIGHT_RADIANCE_UNITS, RADIANCE_BY_GREY, centredNightWindow, chooseNightWindow, distanceToTileMeters,
-  horizonDistanceMeters, illuminancePerRadiance, isNightLightDate, leastSunElevationDeg, luminancePerRadiance, mercatorSpan, mercatorXY,
-  neededNightTiles, nightGreysFromPixels, nightLightTileUrl, nightPixelAt, nightTexels, radianceAboveFloor, radianceOfGrey, windowCovers,
+  MERCATOR_MAX_LAT_DEG, NIGHT_LIGHTS_VISIBILITY_HYSTERESIS_EV, NIGHT_LIGHTS_VISIBILITY_THRESHOLD_LINEAR, NIGHT_RADIANCE_CLIP, NIGHT_RADIANCE_UNITS, RADIANCE_BY_GREY, centredNightWindow, chooseNightWindow, distanceToTileMeters,
+  horizonDistanceMeters, illuminancePerRadiance, isNightLightDate, leastSunElevationDeg, luminancePerRadiance, maxNightLightsLinear, mercatorSpan, mercatorXY,
+  neededNightTiles, nightGreysFromPixels, nightLightTileUrl, nightLightsVisibleAtEv100, nightPixelAt, nightTexels, radianceAboveFloor, radianceOfGrey, windowCovers,
   windowSlot, windowTiles, type MercatorSpan, type NightLightPhotometry,
 } from "./nightLights.js";
 
@@ -77,6 +77,28 @@ describe("night lights", () => {
     expect(threshold).toBeGreaterThan(0.4);
     expect(threshold).toBeLessThan(0.7);
     expect(radianceAboveFloor(0.3, DEFAULTS)).toBe(0);
+  });
+
+  it("gates visibility by exposure with hysteresis across light and picture modes", () => {
+    // At EV 0 (white 1.2 cd/m²), clipped city centres (0.0875 cd/m²) are ~7.3% linear in picture mode and ~49% on white ground in light mode.
+    expect(maxNightLightsLinear("picture", DEFAULTS, 1, 0)).toBeCloseTo(0.0729, 3);
+    expect(maxNightLightsLinear("light", DEFAULTS, 1, 0)).toBeCloseTo(0.486, 2);
+    expect(nightLightsVisibleAtEv100("picture", DEFAULTS, 1, 0, false)).toBe(true);
+    expect(nightLightsVisibleAtEv100("light", DEFAULTS, 1, 0, false)).toBe(true);
+    // At full daylight physical exposure (EV 15), no VIIRS pixel can register in either mode.
+    expect(maxNightLightsLinear("picture", DEFAULTS, 1, 15)).toBeLessThan(NIGHT_LIGHTS_VISIBILITY_THRESHOLD_LINEAR);
+    expect(maxNightLightsLinear("light", DEFAULTS, 1, 15)).toBeLessThan(NIGHT_LIGHTS_VISIBILITY_THRESHOLD_LINEAR);
+    expect(nightLightsVisibleAtEv100("picture", DEFAULTS, 1, 15, false)).toBe(false);
+    expect(nightLightsVisibleAtEv100("light", DEFAULTS, 1, 15, false)).toBe(false);
+    // Hysteresis keeps already-loaded tiles alive for an extra NIGHT_LIGHTS_VISIBILITY_HYSTERESIS_EV stops.
+    const pictureCutoff = Math.log2(maxNightLightsLinear("picture", DEFAULTS, 1, 0) / NIGHT_LIGHTS_VISIBILITY_THRESHOLD_LINEAR);
+    const inBand = pictureCutoff + NIGHT_LIGHTS_VISIBILITY_HYSTERESIS_EV * 0.5;
+    expect(nightLightsVisibleAtEv100("picture", DEFAULTS, 1, inBand, false)).toBe(false);
+    expect(nightLightsVisibleAtEv100("picture", DEFAULTS, 1, inBand, true)).toBe(true);
+    expect(nightLightsVisibleAtEv100("picture", DEFAULTS, 1, pictureCutoff + NIGHT_LIGHTS_VISIBILITY_HYSTERESIS_EV + 0.1, true)).toBe(false);
+    // Floor above clip or zero albedoScale in light mode suppresses visibility completely.
+    expect(nightLightsVisibleAtEv100("picture", { ...DEFAULTS, floor: NIGHT_RADIANCE_CLIP }, 1, -4, true)).toBe(false);
+    expect(nightLightsVisibleAtEv100("light", DEFAULTS, 0, -4, true)).toBe(false);
   });
 
   it("places the ground to the horizon on the Mercator square, the whole width when it holds a pole", () => {

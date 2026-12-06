@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 const versions = {
   "@foss-earth/sky": "0.1.0", "@foss-earth/engine": "0.1.0", "@foss-earth/renderer": "0.1.0",
-  "@foss-earth/ui": "0.1.0", "@foss-earth/research": "0.1.0", "@babylonjs/core": "8.56.2", vite: "8.3.4",
+  "@g-ai/3d-ui": "0.1.0", "@foss-earth/research": "0.1.0", "@babylonjs/core": "8.56.2", vite: "8.3.4",
 };
 const within = (parent, child) => {
   const relative = path.relative(parent, child);

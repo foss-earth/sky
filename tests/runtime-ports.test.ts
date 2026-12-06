@@ -1,6 +1,6 @@
 import { Matrix, FreeCamera, NullEngine, Scene, Vector3 } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry, type SettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { bindSkyReadingsAndNotes, createSkyRuntime, type GroundLightProbeOptions, type NightLightsOptions, type SkyRuntime, type SkyRuntimeOptions } from "../src/babylon/index.js";
 import { adaptEv100, ev100ForIlluminance, luminance } from "../src/skyState.js";
@@ -129,7 +129,46 @@ describe("Sky host/runtime lifecycle", () => {
     h.settings.set("sky.nightLights.switchIlluminance", 35);
     expect(show().night.switchSunDeg).toBeGreaterThan(dusk.night.switchSunDeg! + 0.5);
   });
-  it("meters the ground below from orbit, so the night there shows while the viewpoint is still in sunlight", () => {
+  it("exposes street lighting through the two-point curve and suspends downloads in physical daylight", () => {
+    const updates: Array<{ visible?: boolean }> = [];
+    const createNightLights = vi.fn((_options: NightLightsOptions) => {
+      void _options;
+      return {
+        update: (view: { visible?: boolean }) => { updates.push({ visible: view.visible }); },
+        radianceAt: () => 30.5,
+        getState: () => ({ window: null, pending: null, needed: 0, here: 0, loading: 0, failed: 0, memoryBytes: 0, gpuBytes: 0, downloadedBytes: 0, error: null }),
+        dispose: () => {},
+      };
+    });
+    const h = harness({ createNightLights }, settings => settings.setMany({ "sky.nightLights.mode": "light", "sky.time.utcHours": 12 }));
+    // Daylight (EV ~15) in Optimized mode: night lights are lifted along the curve so night-side cities stay visible.
+    h.sky.update();
+    const optEnv = h.sky.getEnvironment()!;
+    const optTerrain = h.setLighting.mock.calls.at(-1)![0] as { night: { light: number[] } | null };
+    expect(optEnv.ev100).toBeGreaterThan(13);
+    expect(optEnv.nightLightsEv100).toBeLessThan(3);
+    expect(optEnv.nightLights?.exposureHidden).toBe(false);
+    expect(optTerrain.night).not.toBeNull();
+    expect(updates.at(-1)?.visible).toBe(true);
+
+    // Switching to Physically faithful in daylight: night lights match scene EV, become invisible, suspend downloads, and drop terrain.night.
+    h.settings.set("sky.nightLights.exposure", "physical");
+    h.sky.update();
+    const physEnv = h.sky.getEnvironment()!;
+    const physTerrain = h.setLighting.mock.calls.at(-1)![0] as { night: { light: number[] } | null };
+    expect(physEnv.nightLightsEv100).toBeCloseTo(physEnv.ev100, 9);
+    expect(physEnv.nightLights?.exposureHidden).toBe(true);
+    expect(physTerrain.night).toBeNull();
+    expect(updates.at(-1)?.visible).toBe(false);
+
+    // Switching back to Optimized restores visibility and tile updates immediately.
+    h.settings.set("sky.nightLights.exposure", "optimized");
+    h.sky.update();
+    const restoredEnv = h.sky.getEnvironment()!;
+    expect(restoredEnv.nightLights?.exposureHidden).toBe(false);
+    expect(updates.at(-1)?.visible).toBe(true);
+  });
+  it("meters the visible globe in orbit and still blends to local ground at lower altitude", () => {
     // 0° N 0° E on the equinox at 19:00 UTC: the Sun is about 13° down.
     const at = (altMeters: number) => {
       const h = harness({ ecefToGeodetic: () => ({ latRad: 0, lonRad: 0, altMeters }) }, settings => settings.set("sky.time.utcHours", 19));
@@ -141,14 +180,18 @@ describe("Sky host/runtime lifecycle", () => {
     expect(sky.illumination.meteredLux).toBeGreaterThan(100_000);
     expect(luminance(sky.illumination.groundIlluminance)).toBeLessThan(0.1);
     expect(sky.meterGroundShare).toBe(1);
-    expect(sky.meteredEv100).toBe(ev100ForIlluminance(luminance(sky.illumination.groundIlluminance)));
-    // Exposed for the night below, at the metered range's dark end, where an exposure for the sunlit viewpoint was above EV 15.
-    expect(sky).toMatchObject({ ev100: 1, exposureHeld: "dark" });
+    expect(sky.meteredEv100).toBe(ev100ForIlluminance(sky.illumination.visibleGroundMeteredLux!));
+    // At this phase the sunlit edge is in view even though the ground below is in twilight.
+    expect(sky.ev100).toBeGreaterThan(1);
+    expect(sky.ev100).toBeLessThan(12);
     expect(adaptEv100(ev100ForIlluminance(sky.illumination.meteredLux), ev100ForIlluminance(sky.illumination.zenithMeteredLux), 0.75)).toBeGreaterThan(15);
     const detach = bindSkyReadingsAndNotes({ settings: orbit.settings, sky: orbit.sky });
-    expect(orbit.settings.getReading("sky.exposure.groundMeterAltitude")).toContain("At 400 km the meter reads the ground below");
-    expect(orbit.settings.getReading("sky.exposure.mode")).toContain("on the ground below");
+    expect(orbit.settings.getReading("sky.exposure.groundMeterAltitude")).toContain("across the visible globe");
+    expect(orbit.settings.getReading("sky.exposure.mode")).toContain("averaged across the visible globe");
     detach();
+    orbit.settings.setMany({ "sky.exposure.mode": "fixed", "sky.exposure.ev100": 8.5 });
+    orbit.sky.update();
+    expect(orbit.sky.getEnvironment()?.ev100).toBe(8.5);
     // Halfway up the default 20 to 100 km, halfway in stops.
     const middle = at(60_000).sky.getEnvironment()!;
     expect(middle.meterGroundShare).toBeCloseTo(0.5, 12);
@@ -162,5 +205,46 @@ describe("Sky host/runtime lifecycle", () => {
     low.sky.update();
     expect(low.sky.getEnvironment()).toMatchObject({ meterGroundShare: 1, meteredEv100: ev100ForIlluminance(luminance(near.illumination.groundIlluminance)) });
     expect(low.sky.getEnvironment()!.cost.computations).toBe(computations);
+  });
+
+  it("reuses one static 32 KiB atmosphere atlas across flight and orbit without reallocating or rebuilding on altitude changes", () => {
+    let altMeters = 1_500;
+    const h = harness(
+      { ecefToGeodetic: () => ({ latRad: 0, lonRad: 0, altMeters }) },
+      settings => settings.setMany({ "sky.atmosphere.aerialPerspective": "on", "sky.time.utcHours": 14 }),
+    );
+    Object.defineProperty(h.scene.getEngine(), "isWebGPU", { value: true, configurable: true });
+    h.sky.update();
+    const flightEnv = h.sky.getEnvironment()!;
+    const flightAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { update: (d: unknown) => void; dispose: () => void }; params: readonly number[] } | null }).aerial!;
+    expect(flightEnv.aerialPerspective.status).toBe("ready");
+    expect(flightEnv.aerialPerspective.gpuBytes).toBe(32 * 1024);
+    expect(flightAerial.params[2]).toBeCloseTo(0.1, 6);
+    expect(flightAerial.params[3]).toBeCloseTo(0.001, 6);
+    const updateSpy = vi.spyOn(flightAerial.lutTexture, "update");
+    const disposeSpy = vi.spyOn(flightAerial.lutTexture, "dispose");
+
+    // Climb into orbit and descend back to flight: same static 64x64 atlas, zero texture updates or disposals.
+    altMeters = 400_000;
+    h.sky.update();
+    const orbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[] } | null }).aerial!;
+    expect(orbitAerial.lutTexture).toBe(flightAerial.lutTexture);
+    expect(orbitAerial.params[0]).toBeCloseTo(6_371_000 + 400_000, 0);
+
+    altMeters = 2_000;
+    h.sky.update();
+    const backAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[] } | null }).aerial!;
+    expect(backAerial.lutTexture).toBe(flightAerial.lutTexture);
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(disposeSpy).not.toHaveBeenCalled();
+
+    // Changing aerosol optical depth updates the static atlas in place without reallocation.
+    h.settings.set("sky.atmosphere.aerosolOpticalDepth", 0.25);
+    h.sky.update();
+    const dustyAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[] } | null }).aerial!;
+    expect(dustyAerial.lutTexture).toBe(flightAerial.lutTexture);
+    expect(dustyAerial.params[2]).toBeCloseTo(0.25, 6);
+    expect(updateSpy).toHaveBeenCalledOnce();
+    expect(disposeSpy).not.toHaveBeenCalled();
   });
 });

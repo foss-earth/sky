@@ -32,14 +32,14 @@ try {
   const results = [];
   for (const config of [["webgl2", false, false], ["webgpu", false, false], ["webgl2", true, false], ["webgl2", false, true]]) {
     const result = await page.evaluate(`window.runLensFlareCheck(...${JSON.stringify(config)})`);
-    assert.equal(result.cases.length, 8);
+    assert.equal(result.cases.length, 11);
     assert.equal(result.idleFrames, 0);
     results.push(result);
   }
   const evidence = page.captureEvidence();
   assert.deepEqual(evidence.console.filter(item => item.level === "error" || /GPUValidationError/.test(item.text)), []);
   await writeFile(path.join(out, "report.json"), JSON.stringify({ softwareRenderer: true, results }, null, 2));
-  console.log(`32 GPU cases passed; report: ${path.relative(root, path.join(out, "report.json"))}`);
+  console.log(`44 GPU cases passed; report: ${path.relative(root, path.join(out, "report.json"))}`);
 } finally {
   await writeFile(path.join(out, "browser-evidence.json"), JSON.stringify(page.captureEvidence(), null, 2));
   await page.close();

@@ -9,6 +9,7 @@
  */
 
 import { ATMOSPHERE } from "./atmosphere.js";
+import { whiteLuminanceForEv100 } from "./skyState.js";
 
 /** The satellites whose Day/Night Band GIBS serves as gap-filled, moonlight-corrected radiance, as their layers name them. */
 export const NIGHT_LIGHT_SATELLITES = ["NOAA20", "SNPP"] as const;
@@ -151,6 +152,51 @@ export function luminancePerRadiance(photometry: NightLightPhotometry): number {
 
 /** Radiance above the floor, nW/(cm² sr). */
 export const radianceAboveFloor = (radiance: number, photometry: NightLightPhotometry): number => Math.max(0, radiance - photometry.floor);
+
+/** Linear display contribution below which even the brightest clipped VIIRS city centre cannot visibly register (~1/512 linear). */
+export const NIGHT_LIGHTS_VISIBILITY_THRESHOLD_LINEAR = 1 / 512;
+
+/** Hysteresis in stops before dropping loaded night-light tiles once they fall below the visibility threshold. */
+export const NIGHT_LIGHTS_VISIBILITY_HYSTERESIS_EV = 0.75;
+
+/**
+ * Brightest linear RGB value any pixel of a VIIRS night-lights tile can add at `nightEv100`.
+ * Uses `NIGHT_RADIANCE_CLIP` (38.2 nW/(cm² sr)), so if this falls below the visibility threshold,
+ * no tile can visibly contribute to the rendered frame.
+ */
+export function maxNightLightsLinear(
+  mode: "light" | "picture",
+  photometry: NightLightPhotometry,
+  albedoScale: number,
+  nightEv100: number,
+): number {
+  const maxAbove = radianceAboveFloor(NIGHT_RADIANCE_CLIP, photometry);
+  if (!(maxAbove > 0)) return 0;
+  const white = whiteLuminanceForEv100(nightEv100);
+  if (!(white > 0) || !Number.isFinite(white)) return 0;
+  const scale = 1 / white;
+  if (mode === "picture") return maxAbove * luminancePerRadiance(photometry) * scale;
+  if (!(albedoScale > 0)) return 0;
+  return maxAbove * illuminancePerRadiance(photometry) * (albedoScale / Math.PI) * scale;
+}
+
+/**
+ * Whether any pixel of the night-lights tiles could visibly register at `nightEv100`.
+ * Applies `NIGHT_LIGHTS_VISIBILITY_HYSTERESIS_EV` stops of headroom while already loaded
+ * to prevent download/eviction thrashing across the threshold.
+ */
+export function nightLightsVisibleAtEv100(
+  mode: "light" | "picture",
+  photometry: NightLightPhotometry,
+  albedoScale: number,
+  nightEv100: number,
+  currentlyLoaded = false,
+): boolean {
+  const threshold = currentlyLoaded
+    ? NIGHT_LIGHTS_VISIBILITY_THRESHOLD_LINEAR * (2 ** -NIGHT_LIGHTS_VISIBILITY_HYSTERESIS_EV)
+    : NIGHT_LIGHTS_VISIBILITY_THRESHOLD_LINEAR;
+  return maxNightLightsLinear(mode, photometry, albedoScale, nightEv100) >= threshold;
+}
 
 /** Web Mercator coordinates of a place, each from 0 to 1: x east from the antimeridian, y south from the grid's top. */
 export function mercatorXY(latDeg: number, lonDeg: number): [number, number] {

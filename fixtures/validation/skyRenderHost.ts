@@ -6,7 +6,7 @@ import { ecefToGeodetic, geodeticToEcef } from "@foss-earth/engine";
 import { createTerrainLightingAdapter } from "@foss-earth/engine/babylon";
 import { MAP_LOADING_PARAMETERS } from "@foss-earth/engine/settings";
 import { whenMeshesReady } from "@foss-earth/renderer/babylon";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import {
   GROUND_LIGHT_TABLE, GROUND_LIGHT_SAMPLES, GROUND_LIGHT_LEAST_SINE,
   MERCATOR_MAX_LAT_DEG, NIGHT_RADIANCE_UNITS, groundLightAt,

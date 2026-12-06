@@ -30,6 +30,20 @@ const VISIBLE_SHARE = 1 / 1024;
  * before the catalogue is loaded.
  */
 const BRIGHTEST_STAR = { magnitude: -1.46, tintHeadroom: 2 } as const;
+/**
+ * Faint-star fade headroom below `visibleStarMagnitudeLimit`, magnitudes.
+ * Because `VISIBLE_SHARE = 1/1024` encodes to `(1/1024)^(1/2.2) ≈ 11/255` in
+ * 8-bit colour, keeping 2 magnitudes of fade headroom (~4.7/255) avoids abrupt
+ * pop-in as exposure ramps while still pruning >95% of faint stars in bright
+ * twilight and releasing 100% of buffers once `!starsCouldShow(view)`.
+ */
+export const STAR_FADE_HEADROOM_MAG = 2;
+/** Quantization step for active hot-buffer magnitude limits, magnitudes. */
+const MAGNITUDE_QUANTUM = 0.5;
+/** Extra brightening beyond one quantum before shrinking hot buffers, magnitudes. */
+const SHRINK_HYSTERESIS_MAG = 0.5;
+/** GPU vertex + index buffer bytes per active star quad (pos 48 + col 64 + uv 32 + idx 24). */
+export const STAR_GPU_BYTES_PER_STAR = (12 + 16 + 8 + 6) * 4;
 
 export interface StarFieldView {
   catalogue: StarCatalogue;
@@ -54,7 +68,11 @@ export interface StarFieldView {
   pixelAngle: number;
 }
 
+/** Photometry inputs needed to compute star visibility without a catalogue. */
+export type StarVisibilityView = Pick<StarFieldView, "solarIlluminanceAt1AuLux" | "scale" | "sizePx" | "pixelAngle">;
+
 export interface StarFieldCost {
+  /** Active stars currently held in hot CPU/GPU buffers. */
   stars: number;
   /** The last time positions or colours were computed, ms. */
   updateMs: number;
@@ -62,6 +80,12 @@ export interface StarFieldCost {
   visible: boolean;
   /** Where the heading-independent atmosphere samples were evaluated. */
   atmosphere?: "page" | "worker";
+  /** Stars currently present in the supplied catalogue. */
+  loadedStars?: number;
+  /** Hot GPU vertex and index buffer bytes currently allocated for the star mesh. */
+  gpuBytes?: number;
+  /** Effective magnitude cutoff currently held in hot buffers, or `-Infinity` when released. */
+  effectiveMagnitudeLimit?: number;
 }
 
 export interface StarField {
@@ -96,15 +120,46 @@ function starImage(): { data: Uint8Array; mean: number } {
 export function starImageMean(): number { return starImage().mean; }
 
 /**
+ * The faintest visual magnitude that could reach `VISIBLE_SHARE` at this
+ * exposure and star size, with no atmospheric extinction and `tintHeadroom`
+ * allowed for a star's colour. Returns `-Infinity` when `solidAngle <= 0`,
+ * `scale <= 0`, or `solarIlluminanceAt1AuLux <= 0`.
+ */
+export function visibleStarMagnitudeLimit(view: StarVisibilityView): number {
+  const solidAngle = (view.sizePx * view.pixelAngle) ** 2;
+  if (!(solidAngle > 0) || !(view.scale > 0) || !(view.solarIlluminanceAt1AuLux > 0)) return -Infinity;
+  const light = starIlluminanceLux(BRIGHTEST_STAR.magnitude, view.solarIlluminanceAt1AuLux) * BRIGHTEST_STAR.tintHeadroom;
+  const ratio = (light * view.scale) / (VISIBLE_SHARE * solidAngle * starImage().mean);
+  if (!(ratio > 0)) return -Infinity;
+  return BRIGHTEST_STAR.magnitude + 2.5 * Math.log10(ratio);
+}
+
+/**
  * Whether any star could show at an exposure and a star size: the brightest
  * there is, with no air in its way, against the least share of white that is
  * drawn. It needs no catalogue, so by day, when none can, none is loaded.
  */
-export function starsCouldShow(view: Pick<StarFieldView, "solarIlluminanceAt1AuLux" | "scale" | "sizePx" | "pixelAngle">): boolean {
-  const solidAngle = (view.sizePx * view.pixelAngle) ** 2;
-  if (!(solidAngle > 0)) return false;
-  const light = starIlluminanceLux(BRIGHTEST_STAR.magnitude, view.solarIlluminanceAt1AuLux) * BRIGHTEST_STAR.tintHeadroom;
-  return (light * view.scale) / (solidAngle * starImage().mean) >= VISIBLE_SHARE;
+export function starsCouldShow(view: StarVisibilityView): boolean {
+  return visibleStarMagnitudeLimit(view) >= BRIGHTEST_STAR.magnitude;
+}
+
+/**
+ * Resolves the active hot-buffer magnitude cutoff from `limitingMagnitude` and
+ * `visibleStarMagnitudeLimit`, quantized in 0.5 mag steps with shrink hysteresis
+ * so smooth exposure ramps do not churn GPU buffer allocations every frame.
+ */
+function resolveActiveLimit(userLimit: number, visibleLimit: number, currentLimit: number): number {
+  if (!(visibleLimit >= BRIGHTEST_STAR.magnitude) || !(userLimit >= BRIGHTEST_STAR.magnitude)) {
+    return -Infinity;
+  }
+  const desired = Math.min(userLimit, visibleLimit + STAR_FADE_HEADROOM_MAG);
+  const quantized = desired >= userLimit
+    ? userLimit
+    : Math.min(userLimit, Math.ceil(desired / MAGNITUDE_QUANTUM) * MAGNITUDE_QUANTUM);
+  if (!Number.isFinite(currentLimit)) return quantized;
+  if (currentLimit > userLimit || quantized > currentLimit) return quantized;
+  if (currentLimit - desired >= MAGNITUDE_QUANTUM + SHRINK_HYSTERESIS_MAG) return quantized;
+  return currentLimit;
 }
 
 /**
@@ -145,7 +200,9 @@ export function createStarField(scene: Scene, options: { clock(): number }): Sta
   mesh.setEnabled(false);
 
   let directions: Float32Array | null = null;
+  let directionsCatalogue: StarCatalogue | null = null;
   let directionsKey = "";
+  let activeLimit = -Infinity;
   let positions = new Float32Array(0);
   let colors = new Float32Array(0);
   let built = 0;
@@ -157,7 +214,30 @@ export function createStarField(scene: Scene, options: { clock(): number }): Sta
   const transmittance: Rgb = [0, 0, 0];
   let colorState: { inputs: number[]; atmosphere: Atmosphere; catalogue: StarCatalogue; directions: Float32Array; batch: StarAtmosphereResult | null; brightest: number } | null = null;
 
+  function releaseBuffers(): void {
+    mesh.setEnabled(false);
+    if (built > 0) {
+      mesh.geometry?.dispose();
+      built = 0;
+    }
+    activeLimit = -Infinity;
+    directions = null;
+    directionsCatalogue = null;
+    directionsKey = "";
+    positions = new Float32Array(0);
+    colors = new Float32Array(0);
+    tints = new Float64Array(0);
+    lux = new Float64Array(0);
+    lightOf = null;
+    colorState = null;
+  }
+
   function build(count: number): void {
+    if (count === 0) {
+      releaseBuffers();
+      return;
+    }
+    if (built > 0) mesh.geometry?.dispose();
     positions = new Float32Array(count * 12);
     colors = new Float32Array(count * 16);
     const uvs = new Float32Array(count * 8);
@@ -178,44 +258,75 @@ export function createStarField(scene: Scene, options: { clock(): number }): Sta
 
   return {
     update(view) {
-      if (disposed) return { stars: 0, updateMs: 0, visible: false };
+      if (disposed) return { stars: 0, updateMs: 0, visible: false, loadedStars: 0, gpuBytes: 0, effectiveMagnitudeLimit: -Infinity };
       const started = options.clock();
+      const visibleLimit = visibleStarMagnitudeLimit(view);
+      const nextLimit = resolveActiveLimit(view.limitingMagnitude, visibleLimit, activeLimit);
+      // No star can reach the share drawn at this exposure, whatever the air: release hot CPU/GPU
+      // buffers and disable the mesh rather than holding thousands of quads in memory by day.
+      if (!Number.isFinite(nextLimit)) {
+        releaseBuffers();
+        return {
+          stars: 0,
+          updateMs: options.clock() - started,
+          visible: false,
+          loadedStars: view.catalogue.count,
+          gpuBytes: 0,
+          effectiveMagnitudeLimit: -Infinity,
+        };
+      }
+      activeLimit = nextLimit;
       const years = Math.round(view.years);
-      const key = `${view.limitingMagnitude}/${years}`;
-      if (!directions || key !== directionsKey) {
-        directions = starDirections(view.catalogue, years, view.limitingMagnitude);
+      const key = `${activeLimit}/${years}`;
+      if (!directions || directionsCatalogue !== view.catalogue || key !== directionsKey) {
+        directions = starDirections(view.catalogue, years, activeLimit);
+        directionsCatalogue = view.catalogue;
         directionsKey = key;
       }
       const count = directions.length / 3;
-      if (count !== built) build(count);
       if (count === 0) {
-        mesh.setEnabled(false);
-        return { stars: 0, updateMs: options.clock() - started, visible: false };
+        releaseBuffers();
+        return {
+          stars: 0,
+          updateMs: options.clock() - started,
+          visible: false,
+          loadedStars: view.catalogue.count,
+          gpuBytes: 0,
+          effectiveMagnitudeLimit: -Infinity,
+        };
       }
+      if (count !== built) build(count);
       const half = (view.sizePx / 2) * view.pixelAngle;
       const solidAngle = (2 * half) ** 2;
       const toValue = view.scale / (solidAngle * image.mean);
       const batch = view.atmosphereBatch ?? null;
-      const batchEcef = batch?.ecef.length === directions.length ? batch.ecef : null;
-      const workerColors = batch?.colors?.rgb.length === directions.length && Object.is(batch.colors.toValue, toValue) ? batch.colors : null;
-      const workerTransmittance = batchEcef && batch?.transmittance.length === directions.length;
+      const batchEcef = batch && batch.ecef.length >= directions.length && batch.ecef.length % 3 === 0 ? batch.ecef : null;
+      const workerColors = batch?.colors && batch.colors.rgb.length >= directions.length && batch.colors.rgb.length % 3 === 0
+        && Object.is(batch.colors.toValue, toValue) ? batch.colors : null;
+      const workerTransmittance = batchEcef && batch && batch.transmittance.length >= directions.length && batch.transmittance.length % 3 === 0;
       const evaluated = workerColors || workerTransmittance ? "worker" : "page";
-      // No star can reach the share drawn at this exposure, whatever the air: the field would not be drawn,
-      // so its squares and colours, and the air on each star's line of sight, are not worked out.
-      if (!starsCouldShow(view)) {
-        mesh.setEnabled(false);
-        return { stars: count, updateMs: options.clock() - started, visible: false, atmosphere: evaluated };
-      }
       const up = view.observer.up;
       const altitude = Math.max(0, view.observer.altitudeMeters);
       const { catalogue, solarIlluminanceAt1AuLux } = view;
-      if (!lightOf || lightOf.catalogue !== catalogue || !Object.is(lightOf.solarIlluminanceAt1AuLux, solarIlluminanceAt1AuLux) || lightOf.stars < count) {
-        tints = new Float64Array(count * 3);
-        lux = new Float64Array(count);
-        for (let star = 0; star < count; star++) {
-          const tint = starTint(catalogue.colourIndex[star]);
-          tints[star * 3] = tint[0]; tints[star * 3 + 1] = tint[1]; tints[star * 3 + 2] = tint[2];
-          lux[star] = starIlluminanceLux(catalogue.vmag[star], solarIlluminanceAt1AuLux);
+      if (!lightOf || lightOf.catalogue !== catalogue || !Object.is(lightOf.solarIlluminanceAt1AuLux, solarIlluminanceAt1AuLux) || lightOf.stars !== count) {
+        if (lightOf && lightOf.catalogue === catalogue && Object.is(lightOf.solarIlluminanceAt1AuLux, solarIlluminanceAt1AuLux) && lightOf.stars > count) {
+          tints = tints.slice(0, count * 3);
+          lux = lux.slice(0, count);
+        } else {
+          const previous = lightOf && lightOf.catalogue === catalogue && Object.is(lightOf.solarIlluminanceAt1AuLux, solarIlluminanceAt1AuLux) ? lightOf.stars : 0;
+          const nextTints = new Float64Array(count * 3);
+          const nextLux = new Float64Array(count);
+          if (previous > 0) {
+            nextTints.set(tints.subarray(0, previous * 3));
+            nextLux.set(lux.subarray(0, previous));
+          }
+          for (let star = previous; star < count; star++) {
+            const tint = starTint(catalogue.colourIndex[star]);
+            nextTints[star * 3] = tint[0]; nextTints[star * 3 + 1] = tint[1]; nextTints[star * 3 + 2] = tint[2];
+            nextLux[star] = starIlluminanceLux(catalogue.vmag[star], solarIlluminanceAt1AuLux);
+          }
+          tints = nextTints;
+          lux = nextLux;
         }
         lightOf = { catalogue, solarIlluminanceAt1AuLux, stars: count };
       }
@@ -285,12 +396,24 @@ export function createStarField(scene: Scene, options: { clock(): number }): Sta
         if (!reuseColors) mesh.updateVerticesData(VertexBuffer.ColorKind, colors, false, false);
       }
       mesh.setEnabled(visible);
-      return { stars: count, updateMs: options.clock() - started, visible, atmosphere: evaluated };
+      return {
+        stars: count,
+        updateMs: options.clock() - started,
+        visible,
+        atmosphere: evaluated,
+        loadedStars: view.catalogue.count,
+        gpuBytes: built * STAR_GPU_BYTES_PER_STAR,
+        effectiveMagnitudeLimit: activeLimit,
+      };
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       directions = null;
+      directionsCatalogue = null;
+      directionsKey = "";
+      activeLimit = -Infinity;
+      built = 0;
       lightOf = null;
       colorState = null;
       tints = new Float64Array(0);

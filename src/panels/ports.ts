@@ -1,5 +1,5 @@
-import type { SettingsStorage } from "@foss-earth/ui/settings";
-import type { createParameterSection, createSectionsElement, appendHostSections, createHelpTooltip, createIconButton, createChoiceGroup, checkChoice } from "@foss-earth/ui/browser";
+import type { SettingsStorage } from "@g-ai/3d-ui/settings";
+import type { createParameterSection, createSectionsElement, appendHostSections, createHelpTooltip, createIconButton, createChoiceGroup, checkChoice } from "@g-ai/3d-ui/browser";
 /** Temporary structural dial contract; generic implementation stays UI-owned. */
 export interface DialMark {
   id: string;

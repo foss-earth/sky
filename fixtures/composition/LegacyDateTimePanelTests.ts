@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** Retained immutable Date and time assertions require actual checked public UI dials/sections; UNRUN. */
 import { afterEach, describe, expect, it } from "vitest";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { HOUR_MS, solarClockMs, solarDay, solarDayStartMs, utcForSolarClockMs, deviceClockZone, fixedTimeValues, instantInUse, utcOffsetText, zoneByLongitudeMinutes, type ClockZone } from "@foss-earth/sky";
 import { createDateTimePanel as createInjectedDateTimePanel, type DateTimePanelOptions, type SkyDateTimeUiPorts, type SkyPanelRefreshPort } from "@foss-earth/sky/panels";
 export interface LegacyDateTimePanelTestPorts {

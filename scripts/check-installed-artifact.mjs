@@ -15,7 +15,7 @@ const output = path.resolve(args.out ?? path.join(root, "build", "installed-cons
 assert.ok(output.startsWith(path.join(root, "build") + path.sep), "Output must stay in this owner's build directory.");
 const workspace = path.join(output, "workspace"), dependencies = {}, digests = {};
 mkdirSync(workspace, { recursive: true });
-for (const [key, name] of [["sky", "@foss-earth/sky"], ["ui", "@foss-earth/ui"], ["babylon", "@babylonjs/core"], ["typescript", "typescript"]]) {
+for (const [key, name] of [["sky", "@foss-earth/sky"], ["ui", "@g-ai/3d-ui"], ["babylon", "@babylonjs/core"], ["typescript", "typescript"]]) {
   assert.ok(args[key], `Missing --${key}`);
   assert.match(args[`${key}-sha256`] ?? "", /^[a-f0-9]{64}$/, `Missing --${key}-sha256`);
   const archive = path.resolve(args[key]), sha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
@@ -36,7 +36,7 @@ const run = (command, argv, log, extra = {}) => {
 };
 run("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", path.join(root, "build", "npm-cache")], "install.log");
 const installedVersions = {};
-for (const [name,version] of [["@foss-earth/sky","0.1.0"],["@foss-earth/ui","0.1.0"],["@babylonjs/core","8.56.2"],["typescript","5.9.3"]]) {
+for (const [name,version] of [["@foss-earth/sky","0.1.0"],["@g-ai/3d-ui","0.1.0"],["@babylonjs/core","8.56.2"],["typescript","5.9.3"]]) {
   const installed = JSON.parse(readFileSync(path.join(workspace,"node_modules",name,"package.json"),"utf8"));assert.equal(installed.name,name);assert.equal(installed.version,version,`Exact installed version for ${name}`);installedVersions[name]=installed.version;
 }
 writeFileSync(path.join(workspace, "guard.mjs"), `
@@ -52,7 +52,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (result.url.startsWith("file:")) {
     const resolved = realpathSync(fileURLToPath(result.url));
     if (!resolved.startsWith(root)) throw new Error("OUTSIDE_ISOLATED_WORKSPACE: " + resolved);
-    if (process.env.SKY_FORBID_PEERS === "1" && /[/\\\\]node_modules[/\\\\](?:@babylonjs[/\\\\]core|@foss-earth[/\\\\](?:ui|engine|renderer)|react(?:-dom)?)(?:[/\\\\]|$)/.test(resolved)) throw new Error("PURE_IMPORTED_PEER: " + resolved);
+    if (process.env.SKY_FORBID_PEERS === "1" && /[/\\\\]node_modules[/\\\\](?:@babylonjs[/\\\\]core|@foss-earth[/\\\\](?:engine|renderer)|@g-ai[/\\\\]3d-ui|react(?:-dom)?)(?:[/\\\\]|$)/.test(resolved)) throw new Error("PURE_IMPORTED_PEER: " + resolved);
   }
   return result;
 }});
@@ -78,7 +78,7 @@ for (const [name, lib] of [["pure", ["ES2023"]], ["public", ["ES2023", "DOM", "D
 }
 writeFileSync(path.join(workspace,"declaration-closure.mjs"), `import ts from "typescript";import assert from "node:assert/strict";import {realpathSync} from "node:fs";import path from "node:path";
 const root=realpathSync(process.cwd())+path.sep;
-for(const name of ["pure","public"]){const filename="tsconfig."+name+".json",config=ts.readConfigFile(filename,ts.sys.readFile);if(config.error)throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText,"\\n"));const parsed=ts.parseJsonConfigFileContent(config.config,ts.sys,process.cwd());const program=ts.createProgram(parsed.fileNames,parsed.options);for(const file of program.getSourceFiles())assert(realpathSync(file.fileName).startsWith(root),"Declaration escaped isolated workspace: "+file.fileName);if(name==="pure")for(const file of program.getSourceFiles())assert(!/[/\\\\]node_modules[/\\\\](?:@babylonjs[/\\\\]core|@foss-earth[/\\\\](?:ui|engine|renderer)|react(?:-dom)?)(?:[/\\\\]|$)/.test(realpathSync(file.fileName)),"Pure declaration imported peer: "+file.fileName);}
+for(const name of ["pure","public"]){const filename="tsconfig."+name+".json",config=ts.readConfigFile(filename,ts.sys.readFile);if(config.error)throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText,"\\n"));const parsed=ts.parseJsonConfigFileContent(config.config,ts.sys,process.cwd());const program=ts.createProgram(parsed.fileNames,parsed.options);for(const file of program.getSourceFiles())assert(realpathSync(file.fileName).startsWith(root),"Declaration escaped isolated workspace: "+file.fileName);if(name==="pure")for(const file of program.getSourceFiles())assert(!/[/\\\\]node_modules[/\\\\](?:@babylonjs[/\\\\]core|@foss-earth[/\\\\](?:engine|renderer)|@g-ai[/\\\\]3d-ui|react(?:-dom)?)(?:[/\\\\]|$)/.test(realpathSync(file.fileName)),"Pure declaration imported peer: "+file.fileName);}
 console.log("All pure/public declaration files remain in the installed workspace.");`);
 run(process.execPath,["--import","./guard.mjs","./declaration-closure.mjs"],"declaration-closure.log");
 const manifest = JSON.parse(readFileSync(path.join(workspace, "node_modules", "@foss-earth", "sky", "package.json"), "utf8"));

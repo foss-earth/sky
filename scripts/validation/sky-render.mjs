@@ -44,7 +44,7 @@ const sources = await sourceDigests([
   "@foss-earth/engine/babylon",
   "@foss-earth/engine/settings",
   "@foss-earth/renderer/babylon",
-  "@foss-earth/ui/settings",
+  "@g-ai/3d-ui/settings",
   "@foss-earth/research/headless-chrome",
   "vite",
   "@babylonjs/core"

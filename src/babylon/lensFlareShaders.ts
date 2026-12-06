@@ -32,32 +32,49 @@ var maskSamplerSampler: sampler; var maskSampler: texture_2d<f32>;
   fragmentOutputs.color = vec4f((count % 256.0) / 255.0, floor(count / 256.0) / 255.0, 0.0, 1.0);
 }`;
 
+// Visibility is constant across all quads. Read it at their vertices
+// instead of at each covered pixel, especially when glare fills the view.
 export const quadVertexGlsl = `precision highp float;
 attribute vec3 position; attribute vec2 uv; attribute vec3 color;
-varying vec2 vUV; varying vec3 vEnergy;
-void main() { gl_Position = vec4(position, 1.0); vUV = uv; vEnergy = color; }`;
-export const quadFragmentGlsl = `precision highp float;
-uniform sampler2D imageSampler; uniform sampler2D visibilitySampler; uniform float ready;
+uniform sampler2D visibilitySampler; uniform float ready; uniform float clearVisibility;
 varying vec2 vUV; varying vec3 vEnergy;
 void main() {
-  vec2 count = texture2D(visibilitySampler, vec2(0.5)).rg * 255.0;
-  float visible = (count.x + 256.0 * count.y) / ${DISC_SAMPLES.length}.0;
-  float kernel = dot(texture2D(imageSampler, vUV).rgb, vec3(1.0, 1.0 / 255.0, 1.0 / 65025.0));
-  gl_FragColor = vec4(pow(clamp(kernel * vEnergy * visible * ready, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+  float visible = clearVisibility;
+  if (visible < 0.0) {
+    vec2 count = texture2D(visibilitySampler, vec2(0.5)).rg * 255.0;
+    visible = (count.x + 256.0 * count.y) / ${DISC_SAMPLES.length}.0;
+  }
+  gl_Position = vec4(position, 1.0);
+  vUV = uv;
+  vEnergy = color * visible * ready;
 }`;
-export const quadVertexWgsl = `attribute position: vec3f; attribute uv: vec2f; attribute color: vec3f;
+export const quadFragmentGlsl = `precision highp float;
+uniform sampler2D imageSampler;
+varying vec2 vUV; varying vec3 vEnergy;
+void main() {
+  float kernel = dot(texture2D(imageSampler, vUV).rgb, vec3(1.0, 1.0 / 255.0, 1.0 / 65025.0));
+  gl_FragColor = vec4(pow(clamp(kernel * vEnergy, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+export const quadVertexWgsl = `
+attribute position: vec3f; attribute uv: vec2f; attribute color: vec3f;
+var visibilitySamplerSampler: sampler; var visibilitySampler: texture_2d<f32>;
+uniform ready: f32;
+uniform clearVisibility: f32;
 varying vUV: vec2f; varying vEnergy: vec3f;
 @vertex fn main(input: VertexInputs) -> FragmentInputs {
+  var visible = uniforms.clearVisibility;
+  if (visible < 0.0) {
+    let count = textureLoad(visibilitySampler, vec2i(0, 0), 0).rg * 255.0;
+    visible = (count.x + 256.0 * count.y) / ${DISC_SAMPLES.length}.0;
+  }
   vertexOutputs.position = vec4f(vertexInputs.position, 1.0);
-  vertexOutputs.vUV = vertexInputs.uv; vertexOutputs.vEnergy = vertexInputs.color;
+  vertexOutputs.vUV = vertexInputs.uv;
+  vertexOutputs.vEnergy = vertexInputs.color * visible * uniforms.ready;
 }`;
 export const quadFragmentWgsl = `
 var imageSamplerSampler: sampler; var imageSampler: texture_2d<f32>;
-var visibilitySamplerSampler: sampler; var visibilitySampler: texture_2d<f32>;
-uniform ready: f32; varying vUV: vec2f; varying vEnergy: vec3f;
+varying vUV: vec2f; varying vEnergy: vec3f;
 @fragment fn main(input: FragmentInputs) -> FragmentOutputs {
-  let count = textureLoad(visibilitySampler, vec2i(0, 0), 0).rg * 255.0;
-  let visible = (count.x + 256.0 * count.y) / ${DISC_SAMPLES.length}.0;
   let kernel = dot(textureSample(imageSampler, imageSamplerSampler, input.vUV).rgb, vec3f(1.0, 1.0 / 255.0, 1.0 / 65025.0));
-  fragmentOutputs.color = vec4f(pow(clamp(kernel * input.vEnergy * visible * uniforms.ready, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2)), 1.0);
+  fragmentOutputs.color = vec4f(pow(clamp(kernel * input.vEnergy, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2)), 1.0);
 }`;

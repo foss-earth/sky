@@ -402,7 +402,7 @@ export async function run(host: SkyRenderHost, backend: Backend): Promise<Result
       lowView();
       await frame();
       const low = activeSky.getEnvironment();
-      rule("by day near the ground no star is drawn: the stars' exposure within a tenth of a stop of the scene's", [0], [low?.stars?.visible ? 1 : 0], low?.stars?.visible === false && Math.abs(low.ev100 - low.starEv100) < 0.1);
+      rule("by day near the ground no star is drawn: bright daytime sky masks the star curve", [0], [low?.stars?.visible ? 1 : 0], low?.stars?.visible === false && (low?.starEv100 ?? 0) > 12);
       // From 400 km the sky is black beside the sunlit planet: the stars show at an exposure of their own, the planet's as it was.
       camera.position.copyFrom(up.scale(400_000));
       camera.minZ = 100;
@@ -410,7 +410,7 @@ export async function run(host: SkyRenderHost, backend: Backend): Promise<Result
       camera.setTarget(camera.position.add(up.scale(1000)));
       await starCheck("a bright star from 400 km by day", () => {
         const high = activeSky.getEnvironment();
-        return !!high && high.starEv100 === 1 && high.ev100 > 15;
+        return !!high && high.starEv100 > 1 && high.starEv100 < high.ev100 && high.ev100 > 15;
       });
       const high = activeSky.getEnvironment();
       result.notes.push(`from 400 km by day: the scene at EV ${high?.ev100.toFixed(2)}, the stars at EV ${high?.starEv100.toFixed(2)}`);

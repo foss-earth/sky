@@ -1,6 +1,6 @@
 import { DEG_TO_RAD } from "@foss-earth/engine";
 import type { SkyModelHost } from "./ports.js";
-import { SKY_PARAMETERS } from "@foss-earth/sky/settings";
+import { SKY_PARAMETERS, type StarExposureMode } from "@foss-earth/sky/settings";
 import { ATMOSPHERE, createAtmosphere, type Rgb } from "@foss-earth/sky";
 import { lunarEphemeris, lunarPosition, moonIlluminanceLux, moonMagnitude } from "@foss-earth/sky";
 import { solarEphemeris, solarPosition } from "@foss-earth/sky";
@@ -233,11 +233,13 @@ export function run(host: SkyModelHost): Record<string, unknown> {
   };
 
   // The daytime sky by the viewpoint's height, the Sun 60° up, and the exposure the stars are shown at there.
-  // Metering on the sky behind them, as a reflected-light meter does (ISO 2720, K = 12.5: EV = log2(8 L)), is what
-  // `sky.stars.daylightAltitude` stands in for with a straight line between its two heights. The scene is metered
-  // as the runtime meters it: at the viewpoint near the ground, on level ground below high above it
-  // (`sky.exposure.groundMeterAltitude`).
-  const starHeights = defaultOf<{ min: number; max: number }>("sky.stars.daylightAltitude");
+  // Stars follow the altitude-independent two-point curve, masked by the sky's own reflected-light EV
+  // (ISO 2720, K = 12.5: EV = log2(8 L)) wherever the daytime sky behind them is bright.
+  const starMode = defaultOf<StarExposureMode>("sky.stars.exposure");
+  const starCurve = {
+    sceneEv: defaultOf<{ min: number; max: number }>("sky.stars.curveSceneEv"),
+    starEv: defaultOf<{ min: number; max: number }>("sky.stars.curveStarEv"),
+  };
   const meterHeights = defaultOf<{ min: number; max: number }>("sky.exposure.groundMeterAltitude");
   const overhead = (altitude: number, mu: number): number => {
     atmosphere.sunTransmittance(altitude, mu, reference);
@@ -266,7 +268,7 @@ export function run(host: SkyModelHost): Record<string, unknown> {
       zenithGroundLux: luminance(levelGround(1)),
     }, meterGroundShare);
     const scene = inRange(adaptEv100(meter.meteredEv100, meter.zenithEv100, DEFAULT_EXPOSURE.adaptation));
-    const stars = starEv100(scene, DEFAULT_EXPOSURE.minEv100, altitude, starHeights.min * 1000, starHeights.max * 1000);
+    const stars = starEv100(scene, sky, starMode, starCurve);
     return {
       km,
       skyMeanCdPerM2: round(sky),
@@ -343,7 +345,7 @@ export function run(host: SkyModelHost): Record<string, unknown> {
   });
 
   return {
-    parameters, solar, light, moon, stars, starsByHeight: { heightsKm: starHeights, meterGroundHeightsKm: meterHeights, sunElevationDeg: 60, rows: starsByHeight },
+    parameters, solar, light, moon, stars, starsByHeight: { starMode, starCurve, meterGroundHeightsKm: meterHeights, sunElevationDeg: 60, rows: starsByHeight },
     accuracy: { transmittanceWorstErrorAgainstBruteForce: round(transmittanceWorst, 3), convergence, groundTable },
     cost, exposure: { defaults: DEFAULT_EXPOSURE, rows: exposure },
   };

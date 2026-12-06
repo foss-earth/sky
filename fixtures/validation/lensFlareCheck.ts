@@ -6,7 +6,7 @@ const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
 interface Case {
   name: string;
   state: LensFlareState;
-  pixels: { max: number; lit: number; source: number[]; hash: number };
+  pixels: { max: number; lit: number; white: number; source: number[]; halo: number; hash: number };
 }
 
 /** Source-level compositor regression check; separate from installed-core qualification. */
@@ -64,28 +64,44 @@ async function runLensFlareCheck(backend: "webgl2" | "webgpu", rightHanded = fal
     const source = point ? [...context.getImageData(Math.round(point.x), Math.round(point.y), 1, 1).data] : [];
     const raw = await reading;
     const pixels = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-    let max = 0, lit = 0, hash = 2166136261;
+    let max = 0, lit = 0, white = 0, hash = 2166136261;
     for (let i = 0; i < pixels.length; i++) {
       hash = Math.imul(hash ^ pixels[i], 16777619) >>> 0;
       if (i % 4 !== 3) { max = Math.max(max, pixels[i]); if (pixels[i] > 0) lit++; }
+      else if (Math.min(pixels[i - 3], pixels[i - 2], pixels[i - 1]) >= 250) white++;
     }
-    return { max, lit, source, hash };
+    const haloAt = ((300 + 47) * 600 + 300 + 47) * 4;
+    const halo = Math.max(pixels[haloAt], pixels[haloAt + 1], pixels[haloAt + 2]);
+    return { max, lit, white, source, halo, hash };
   };
   const check = async (name: string, fraction: number): Promise<void> => {
     const state = await settle(), pixels = await capture();
     cases.push({ name, state, pixels });
     if (state.sources[0]?.visibleFraction !== fraction) throw new Error(`${backend}/${name}: ${JSON.stringify(state)}`);
-    if ((pixels.max > 0) !== (fraction > 0)) throw new Error(`${backend}/${name}: unexpected rendered pixels`);
+    if ((pixels.max > 0) !== (fraction > 0)) throw new Error(`${backend}/${name}: unexpected rendered pixels: ${JSON.stringify(pixels)}`);
     if (fraction > 0 && pixels.source[0] < 200) throw new Error(`${backend}/${name}: glare is not at the source pixel`);
   };
   try {
     await check("visible", 1);
+    if (scene.customRenderTargets.length) throw new Error("Clear Sun used a depth pass");
+    blocker.position.x = 2; blocker.setEnabled(true);
+    await check("blocker-away-from-sun", 1);
+    if (scene.customRenderTargets.length) throw new Error("Out-of-probe mesh caused a depth pass");
     blocker.position.x = -0.5; blocker.setEnabled(true); await check("half", 0.5);
+    if (scene.customRenderTargets.length !== 1) throw new Error("In-probe blocker did not activate depth");
     blocker.position.x = 0; await check("blocked", 0);
     blocker.setEnabled(false); view = { ...view, horizonDot: 0 }; await check("earth-half", 0.5);
     blocker.position.y = 0.5; blocker.setEnabled(true); await check("earth-and-upper-blocker", 0);
     blocker.setEnabled(false); blocker.position.y = 0; view = { ...view, horizonDot: 0.01 }; await check("earth", 0);
-    view = { ...view, horizonDot: -1, direction: new Vector3(0.15, 0.08, rightHanded ? -1 : 1).normalize() };
+    // A night-side orbital exposure with the photosphere still crossing the limb.
+    // The glare must retain its dark wings even when the remaining half is extremely bright.
+    view = { ...view, horizonDot: 0, white: 1.2 * 2 };
+    await check("orbital-sunset-low-ev", 0.5);
+    const sunset = cases.at(-1)!.pixels;
+    if (sunset.halo >= 220) throw new Error(`Sunset glare clipped beyond the core: ${JSON.stringify(sunset)}`);
+    view = { ...view, horizonDot: 0.01 };
+    await check("orbital-sunset-hidden", 0);
+    view = { ...view, white: 1.2 * 2 ** 12, horizonDot: -1, direction: new Vector3(0.15, 0.08, rightHanded ? -1 : 1).normalize() };
     await check("off-axis", 1); await check("repeat", 1);
     if (cases.at(-1)!.pixels.hash !== cases.at(-2)!.pixels.hash) throw new Error("Repeated still changed pixels");
     await settle();

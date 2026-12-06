@@ -1,6 +1,6 @@
 import { FreeCamera, Matrix, NullEngine, Scene, Vector3, VertexBuffer, type DirectionalLight, type Mesh } from "@babylonjs/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { createSkyEvaluationState, type SkyEvaluationResult } from "../src/skyEvaluation.js";
 import type { SkyEvaluator, SkyEvaluatorStatus } from "../src/skyEvaluationWorker.js";
@@ -44,6 +44,7 @@ function night(catalogue: StarCatalogue, evaluator: SkyEvaluator | undefined, se
     settings,
     turn(angle: number) { world = Matrix.RotationYawPitchRoll(angle, angle / 2, 0); },
     async frames(count: number) { for (let frame = 0; frame < count; frame++) { sky.update(); await settle(); } },
+    mesh: () => scene.getMeshByName("sky-dome") as Mesh,
     dome: () => buffers().map(buffer => sent.get(buffer)),
     uploads: () => buffers().map(buffer => counts.get(buffer) ?? 0),
     sun: () => (scene.getLightByName("sky-sun") as DirectionalLight).direction.asArray(),
@@ -78,4 +79,28 @@ describe("The sky dome's vertices", () => {
       }
     });
   }
+
+  it("follows the live world without a radiance evaluation or vertex upload when stars are off", async () => {
+    const flight = night(await loadStarCatalogue(), inProcess(), {
+      "sky.stars.mode": "off", "sky.update.sunAngle": 5,
+    });
+    await flight.frames(2);
+    const mesh = flight.mesh();
+    const initial = mesh.rotationQuaternion!.asArray();
+    const uploads = flight.uploads();
+    expect(mesh.ignoreCameraMaxZ).toBe(false);
+    expect(mesh.material?.disableDepthWrite).toBe(true);
+
+    flight.turn(0.1);
+    await flight.frames(1);
+
+    const world = Matrix.RotationYawPitchRoll(0.1, 0.05, 0);
+    const expectedUp = Vector3.TransformNormal(Vector3.Right(), world);
+    const rotation = Matrix.Identity();
+    mesh.rotationQuaternion!.toRotationMatrix(rotation);
+    const actualUp = Vector3.TransformNormal(Vector3.Up(), rotation);
+    expect(mesh.rotationQuaternion!.asArray()).not.toEqual(initial);
+    expect(Vector3.Distance(actualUp, expectedUp)).toBeLessThan(1e-6);
+    expect(flight.uploads()).toEqual(uploads);
+  });
 });

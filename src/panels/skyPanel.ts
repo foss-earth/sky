@@ -1,6 +1,7 @@
 import type { SkyPanelUiPorts, SkyPanelRefreshPort, SkyPanelStorageOptions } from "./ports.js";
+import { createStarExposureCurve } from "./starExposureCurve.js";
 import { SKY_TAB } from "../settings.js";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { HOUR_MS, solarDayStartMs } from "../solarDay.js";
 import { solarPosition } from "../solarPosition.js";
 import { TIME_PARAMETER_IDS, clockTime, instantInUse, isoDate, solarMinuteMs } from "../time.js";
@@ -17,6 +18,8 @@ export interface SkyPanelOptions extends SkyPanelStorageOptions {
    * the sky model is off. Null while it is not known.
    */
   getPlace(): { latDeg: number; lonDeg: number } | null;
+  /** Optional live exposure reading for the star boost curve widget. */
+  getExposure?: () => { ev100: number; starEv100: number } | null;
   /** Host UTC clock, ms since 1970. */
   now: () => number;
   /** Opens the Date and time tab, where the time the Sun is placed for is set; the Sky tab links to it when given. */
@@ -52,7 +55,7 @@ export function sunSummary(settings: SettingsRegistry, place: { latDeg: number; 
 /**
  * The contents of the Sky tab: where the Sun is, with a link to the Date and
  * time tab that sets the time; then the atmosphere and the sky model, the
- * Moon and the stars, the ground's light, the night lights, and exposure.
+ * Moon and the stars, the ground's light, and exposure.
  * Any section a host's parameters are homed in follows.
  */
 export function createSkyPanel(options: SkyPanelOptions): SkyPanelHandle {
@@ -87,9 +90,20 @@ export function createSkyPanel(options: SkyPanelOptions): SkyPanelHandle {
   };
   describe();
 
-  const own = ["atmosphere", "night", "surface", "nightLights", "exposure"].map(section => ({ section, handle: createParameterSection(settings, { document, tab: SKY_TAB, section, refresh: options.refresh, panelStorage: options.panelStorage }) }));
+  const starCurve = createStarExposureCurve({ document, settings, getExposure: options.getExposure });
+  const own = ["atmosphere", "night", "surface", "exposure"].map(section => ({
+    section,
+    handle: createParameterSection(settings, {
+      document,
+      tab: SKY_TAB,
+      section,
+      refresh: options.refresh,
+      panelStorage: options.panelStorage,
+      main: section === "night" ? starCurve.element : undefined,
+    }),
+  }));
   const sections = createSectionsElement(own.map(({ section, handle }) => ({
-    id: `${SKY_TAB}.${section}`, title: settings.getSectionTitle(SKY_TAB, section), element: handle.element, defaultOpen: section !== "surface" && section !== "nightLights",
+    id: `${SKY_TAB}.${section}`, title: settings.getSectionTitle(SKY_TAB, section), element: handle.element, defaultOpen: section !== "surface",
   })), { document, storage: options.panelStorage });
   const hostSections = appendHostSections(settings, SKY_TAB, sections, own.map(({ section }) => section), { document, refresh: options.refresh, panelStorage: options.panelStorage });
   const element = document.createElement("div");
@@ -101,7 +115,10 @@ export function createSkyPanel(options: SkyPanelOptions): SkyPanelHandle {
   });
   // The clock and the place shown move without the registry knowing: look again while the tab is on screen.
   const stopRefresh = options.refresh.subscribe(() => {
-    if (element.isConnected && !document.hidden) describe();
+    if (element.isConnected && !document.hidden) {
+      describe();
+      if (options.getExposure) starCurve.refresh();
+    }
   });
 
   return {
@@ -113,6 +130,7 @@ export function createSkyPanel(options: SkyPanelOptions): SkyPanelHandle {
       unsubscribe();
       if (link && open) link.removeEventListener("click", open);
       help.destroy();
+      starCurve.destroy();
       for (const { handle } of own) handle.destroy();
       hostSections.destroy();
       sections.destroy();

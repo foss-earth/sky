@@ -122,6 +122,8 @@ export interface Atmosphere {
   skyIrradiance(altitudeMeters: number, muSun: number, out: Rgb): Rgb;
   /** The same on level ground at sea level, from a table: cheap enough for every direction that meets the ground. */
   groundSkyIrradiance(muSun: number, out: Rgb): Rgb;
+  /** Isotropic multiple-scattering luminance at a height and Sun cosine, per unit extraterrestrial illuminance. */
+  multipleScattering?(altitudeMeters: number, muSun: number, out: Rgb): Rgb;
   /** Releases an optional worker numeric kernel; absent on the reference-only path. */
   dispose?(): void;
 }
@@ -741,6 +743,10 @@ function buildAtmosphere(parameters: AtmosphereParameters, now: () => number, nu
     radiance: radianceAt,
     skyIrradiance,
     groundSkyIrradiance,
+    multipleScattering(altitudeMeters, muSun, out) {
+      multipleScatteringAt(RG + Math.max(0, altitudeMeters), Math.min(1, Math.max(-1, muSun)), out);
+      return out;
+    },
   };
   const tables: AtmosphereNumericSnapshot = { aerosolOpticalDepth: aerosol, groundAlbedo: albedo, transmittance, multipleScattering, groundIrradiance };
   if (numericPorts) {

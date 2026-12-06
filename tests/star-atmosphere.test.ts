@@ -33,7 +33,7 @@ describe("heading-independent star atmosphere batches", () => {
       const illumination = computeSkyIllumination(atmosphere, solarEphemeris(utcMs), observer, { nightLuminance: 0.001 });
       const request: StarEvaluationRequest = { generation: 1, toEcef,
         catalogue: supplied ? undefined : { directions, vmag: catalogue.vmag, colourIndex: catalogue.colourIndex, solarIlluminanceAt1AuLux: 128_000 },
-        presentation: { mode: "fixed", ev100: -8, adaptation: 0.75, meterRange: { min: 1, max: 16 }, daylightAltitude: { min: 15, max: 80 },
+        presentation: { mode: "fixed", ev100: -8, adaptation: 0.75, meterRange: { min: 1, max: 16 },
           sizePx: 2, pixelAngle: 0.001, imageMean: starImageMean() } };
       const batch = state.evaluate(structuredClone(request), illumination, atmosphere); supplied = true;
       expect(batch.transmittance.byteLength).toBe(0);
@@ -55,7 +55,7 @@ describe("heading-independent star atmosphere batches", () => {
     }
     state.dispose(); page.dispose(); worker.dispose();
     expect(() => state.evaluate({ generation: 1, toEcef: celestialToEcefMatrix(0), presentation: { mode: "fixed", ev100: 0, adaptation: 1,
-      meterRange: null, daylightAltitude: null, sizePx: 2, pixelAngle: 0.001, imageMean: starImageMean() } },
+      meterRange: null, sizePx: 2, pixelAngle: 0.001, imageMean: starImageMean() } },
     computeSkyIllumination(atmosphere, solarEphemeris(0), observerFromGeodetic([6378137, 0, 0], { latRad: 0, lonRad: 0, altMeters: 0 }), { nightLuminance: 0 }), atmosphere)).toThrow("disposed");
   });
 

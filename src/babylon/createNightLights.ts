@@ -1,6 +1,6 @@
 import { Constants, RawTexture, Texture, type InternalTexture, type Scene } from "@babylonjs/core";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
-import { isNumberRange } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import { isNumberRange } from "@g-ai/3d-ui/settings";
 import {
   NIGHT_LIGHT_SATELLITES, NIGHT_TILE_PIXELS, chooseNightWindow, horizonDistanceMeters, isNightLightDate, mercatorSpan, neededNightTiles,
   nightGreysFromPixels, nightLightTileUrl, nightPixelAt, nightTexels, nightTileKey, radianceOfGrey, sameNightWindow, windowSlot,
@@ -29,6 +29,8 @@ export interface NightLightsView {
   altitudeMeters: number;
   /** Unit vector to the Sun in the Earth's axes. */
   sun: readonly [number, number, number];
+  /** Whether night lights could visibly contribute at the current exposure (defaults to true). When false, downloads abort and hot CPU/GPU tile memory is released. */
+  visible?: boolean;
 }
 
 export interface NightLightsState {
@@ -353,6 +355,18 @@ export function createNightLights(options: NightLightsOptions): NightLights {
       settings.setNote("sky.nightLights.date", valid ? null : "Not a date: write it as year-month-day, such as 2025-09-21. No night lights are downloaded meanwhile.");
     }
     if (!valid) return;
+    if (view.visible === false) {
+      if (neededKey === "hidden") return;
+      const hadTexture = texture !== null;
+      neededKey = "hidden";
+      kept.clear();
+      shown = null;
+      target = null;
+      needed = [];
+      cleanupAll("Sky night lights exposure hide failed.", [abortAll, stopRetry, disposeTexture]);
+      if (hadTexture) options.requestRender();
+      return;
+    }
     const radius = horizonDistanceMeters(view.altitudeMeters);
     const span = mercatorSpan(view.latDeg, view.lonDeg, radius);
     // The texture wraps a tile's column and row into its slot, which needs a power of two across.

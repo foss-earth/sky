@@ -2,7 +2,7 @@ import { NullEngine, Scene } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SKY_PARAMETERS } from "../settings.js";
 import { HOST_MAP_PARAMETERS } from "../../tests/host-settings.js";
-import { createSettingsRegistry, type SettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/3d-ui/settings";
 import {
   NIGHT_TILE_PIXELS, chooseNightWindow, horizonDistanceMeters, mercatorSpan, neededNightTiles, nightLightTileUrl, radianceOfGrey,
   type NightTile, type NightWindow,
@@ -373,5 +373,39 @@ describe("night lights' tiles", () => {
     for (const release of cancel) expect(release).toHaveBeenCalledOnce();
     expect(decodeImage).not.toHaveBeenCalled(); expect(h.onDownloadBytes).not.toHaveBeenCalled(); expect(h.updateTextureData).not.toHaveBeenCalled(); expect(h.requestRender).not.toHaveBeenCalled();
     expect(h.lights.getState()).toMatchObject({ window: null, pending: null, loading: 0, memoryBytes: 0, gpuBytes: 0, downloadedBytes: 0 });
+  });
+
+  it("downloads nothing while hidden by exposure, releases GPU and hot tile RAM when hidden, and resumes when visible again", async () => {
+    const h = harness();
+    // Hidden by exposure from the start: zero fetches, zero GPU/RAM.
+    h.lights.update({ ...MINNEAPOLIS, visible: false });
+    expect(h.requests).toHaveLength(0);
+    expect(h.lights.getState()).toMatchObject({ window: null, pending: null, needed: 0, loading: 0, memoryBytes: 0, gpuBytes: 0 });
+    expect(getTerrainNightLightMap(h.scene)).toBeNull();
+
+    // Become visible: tiles download and mount.
+    h.lights.update({ ...MINNEAPOLIS, visible: true });
+    expect(h.requests.length).toBeGreaterThan(0);
+    await answerAll(h);
+    expect(getTerrainNightLightMap(h.scene)).not.toBeNull();
+    expect(h.lights.getState().gpuBytes).toBeGreaterThan(0);
+    expect(h.lights.getState().memoryBytes).toBeGreaterThan(0);
+
+    // Start a zoom change so fetches are also in-flight, then hide by exposure.
+    const asked = h.requests.length;
+    h.lights.update({ ...MINNEAPOLIS, altitudeMeters: 400_000, visible: true });
+    const inFlight = h.requests.slice(asked).filter(r => !r.signal.aborted);
+    expect(inFlight.length).toBeGreaterThan(0);
+    const rendersBeforeHide = h.requestRender.mock.calls.length;
+    h.lights.update({ ...MINNEAPOLIS, altitudeMeters: 400_000, visible: false });
+    expect(inFlight.every(r => r.signal.aborted)).toBe(true);
+    expect(getTerrainNightLightMap(h.scene)).toBeNull();
+    expect(h.lights.getState()).toMatchObject({ window: null, pending: null, needed: 0, loading: 0, memoryBytes: 0, gpuBytes: 0 });
+    expect(h.requestRender.mock.calls.length).toBeGreaterThan(rendersBeforeHide);
+
+    // Becoming visible again cleanly resumes downloading.
+    const countBeforeResume = h.requests.length;
+    h.lights.update({ ...MINNEAPOLIS, visible: true });
+    expect(h.requests.length).toBeGreaterThan(countBeforeResume);
   });
 });

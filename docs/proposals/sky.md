@@ -57,28 +57,18 @@ the user's `sky.exposure.meterRange`; outside it the reading shows where the met
 is and that the scene is left darker or brighter. Fixed mode holds
 `sky.exposure.ev100` for comparisons.
 
-**High above the ground the meter reads the ground below.** Near the ground the
-light at the viewpoint is the light on the scene. Far above it, it is not: the
-viewpoint stays in sunlight until the Sun is as far below the ground's horizon as
-the horizon dips, 20° at 400 km, long after the lamps below have come on at 5°
-([Night lights](#night-lights)). Metered at the viewpoint, the night side was shown
-at full sunlight's exposure, EV 15.7, where the brightest lit ground is a
-hundred-thousandth of white, and its lamps showed only once the viewpoint itself
-had passed into the Earth's shadow. So between the two heights of
-`sky.exposure.groundMeterAltitude` the reading moves, in stops, from the light at
-the viewpoint to the Sun's and the sky's light on level ground at sea level directly
-below it, as one meters the subject rather than the camera, and the overhead
-reading that adaptation starts from moves with it (`meterEv100` in
-[skyState.ts](../../src/skyState.ts)). The defaults are 20 and 100 km. Below 20 km
-the horizon dips less than those 5°, and an aircraft and its cockpit are lit as the
-viewpoint is, so a flight is metered as it was; from 100 km, where space is taken
-to begin, the planet is a subject seen from afar. Over the day side the two
-readings agree within a stop: with the Sun 60° up the scene is shown at EV 15.4 from
-orbit, against 15.7 metered at the viewpoint. Over the night side the ground's
-reading takes exposure to the range's dark end, EV 1, where the lamps show. It is
-the ground under the viewpoint, not the ground in view: looking from over the day
-side across the terminator, the night beyond is shown at the day's exposure, as a
-camera's meter would show it.
+**The ground meter widens with altitude.** Between the two heights of
+`sky.exposure.groundMeterAltitude`, the reading moves in stops from the low-altitude
+reference to the light on level ground directly below. The overhead reading that
+sets the adaptation baseline moves with it. The default transition is 20 to 100 km.
+
+Once the eye is above 100 km, the ground meter gradually widens to the full visible
+disk by 200 km. It estimates the disk's mean daylight and moonlight weighted by
+apparent area, plus the night sky contribution. The meter sees the same disk as
+the camera turns at one eye position. A dark point directly beneath the camera
+can share the visible globe with a sunlit side, so the exposure now follows their
+combined light. A fully dark disk still meters for night. The calculation uses a
+fixed number of atmosphere lookups when the sky updates in space. [Meter implementation](../../src/skyState.ts)
 
 **Exposure follows the light part of the way down.** A camera's meter shows a scene
 at one brightness whatever lights it. Dusk then looks as bright as noon, and with
@@ -752,10 +742,11 @@ whether or not the viewpoint is still in sunlight ([One scale](#one-scale)).
 
 ## Camera lens flare
 
-`sky.exposure.lensFlare` is one optional control in **Sky → Exposure and
-display**, shared by Earth and 0SFS flight: **Off** (the default), **Glare**
-(halo and six rays), or **Flare** (also four lens reflections). Addresses use
-`set.sky.exposure.lensFlare=flare`. It requires the Dome model and WebGL 2 or
+`sky.exposure.lensFlare` is a control in **Sky → Exposure and display**, shared
+by Earth and 0SFS flight. **Flare** is the default and draws the Sun's halo,
+six rays, and four lens reflections. **Glare** draws the halo and rays.
+**Off** disables the effect, including by URL with `set.sky.exposure.lensFlare=off`.
+The effect requires the Dome model and WebGL 2 or
 WebGPU. It is off in XR: a screen-space nominal camera lens is not an optical
 model of either headset eye. The Moon and lamps retain their existing images;
 they do not acquire these Sun ghosts.
@@ -771,6 +762,11 @@ fixed share of `E_excess / W`, times the visible disc fraction, distributed
 over its angular image area by a kernel with measured unit integral. Below
 white there is no flare. Lowering fixed EV by one stop, or adding one stop of
 display compensation, increases it; metered exposure follows the same rule.
+The screen compositor softens the gain at extreme source-to-white ratios
+before applying the visible fraction. The halo and ghost wings retain their
+gradient at night-side exposure while the contribution still vanishes as the
+Sun goes behind a blocker. The reported exposure uses incident light and is
+independent of this display adjustment.
 At EV 12 the unattenuated Sun is 18.60 stops over white. Air dims and reddens
 both glare and ghosts before their fixed coating tints are applied.
 
@@ -795,10 +791,10 @@ physical; the nominal lens's point-spread function is an explicit assumption.
 | Glare image | Half-angle 9°, with core Gaussian σ 0.025, halo width 0.12 and relative peak 0.04, in image half-sides; taper `(1−r²)²` to zero at the edge |
 | Aperture | Six rays, three lines 60° apart; transverse Gaussian σ 0.008, longitudinal width 0.15, relative peak 0.12 per line; a nominal even six-blade aperture gives six rays |
 | Ghost spacing | 0.60, 1.15, 1.65, 2.10 times the displacement from source towards the optical axis; screen centre is the axis |
-| Ghost angular radii | 1.2°, 2°, 0.7°, 1.4°: four fixed defocused aperture images |
+| Ghost angular radii | 1.2°, 2°, 0.7°, 1.4° on axis. Off-axis images compress along the radial direction and dim as less light reaches the sensor |
 | Ghost energy shares | 0.000012, 0.000008, 0.000012, 0.000008 before tint; 0.004% total, of the order of double reflections from surfaces with residual reflectance below 1% |
 | Ghost RGB coating factors | (0.60,0.85,1), (0.65,1,0.75), (1,0.70,0.50), (0.70,0.65,1); assumed wavelength-dependent coating losses, never scene-dependent |
-| Ghost kernel | Disc base 0.18 plus a Gaussian ring of peak 0.60 at radius 0.78, width 0.10; the final 1/15 of its radius tapers to zero |
+| Ghost kernel | Rounded six-blade pupil with base 0.18 and a Gaussian ring of peak 0.60 at normalized radius 0.78, width 0.10; the final 1/15 of its radius tapers to zero |
 | Image storage | Two 128×128 kernels in one atlas, normalized after quantization; three base-255 digits store linear intensity, avoiding stepped faint wings while preserving bilinear filtering |
 
 The original Sun disc is retained: redistributing at most 0.104% would change
@@ -812,21 +808,26 @@ A square 32×32 packed-depth target looks at the Sun from the rendering eye,
 with the Sun's actual angular diameter, a square projection, and the view's
 near/far planes. It renders visible, enabled, opaque or alpha-tested meshes
 that write depth and pass the main camera's layer mask. This includes terrain,
-Google 3D Tiles, aircraft and opaque cockpit structures; alpha tests, skinning
-and morphs use Babylon's depth shaders on both backends. Sky and non-depth
+Google 3D Tiles, aircraft and opaque cockpit structures. Static mesh bounds
+outside the probe frustum are skipped. Animated vertices and instanced meshes
+retain depth coverage even when the source mesh bounds alone would be outside
+the probe. Alpha tests, skinning and morphs use Babylon's depth shaders on both
+backends. Sky and non-depth
 overlays are excluded. Transparent glass transmits the flare, as it transmits
 the Sun; this model adds no glass attenuation. Unloaded geometry cannot occlude.
 
 An analytic spherical Earth horizon, using the sky atmosphere's radius and
 observer altitude, and the actual view frustum mask the same 812 equal-area
-disc samples. A one-pixel GPU pass counts samples that are both eligible and
-still clear in depth. Its two bytes hold the exact count, so CPU state and GPU
+disc samples. The full-disc case reuses its precomputed mask. When there are
+possible blockers, a one-pixel GPU pass counts samples that are both eligible
+and still clear in depth. Its two bytes hold the exact count, so CPU state and GPU
 visibility agree. Sample resolution is 1/812 (0.123%); very thin occluders can
 alias. The sphere follows the sky model, not an ellipsoid terrain silhouette;
 loaded terrain supplies its own depth edge.
 
-One screen mesh draws the glare and four ghost quads using that frame's GPU
-count. A late CPU readback cannot leave an old flare on screen. Readiness checks
+One screen mesh draws the glare and four ghost quads. Its vertices sample
+that frame's GPU count or use the known visible fraction if the probe has no
+candidate blockers. A late CPU readback cannot leave an old flare on screen. Readiness checks
 are guarded because Babylon's depth-target prewarm also emits its unbind event;
 prewarm must never publish an earlier frame's depth. Shader preparation polls
 with backoff and stops when ready, disposed or after a reported 10-second
@@ -837,11 +838,11 @@ continuous render hold. Occluders with animated vertices are sampled on every
 host-requested frame, even when their node transforms do not change.
 
 Off never constructs a probe, shader material, mesh, atlas, render target or
-timer. Turning it off disposes all owned resources. On adds a tiny depth pass
-(one depth draw per contributing mesh), a one-pixel reduction draw and one
-composite draw. It does not copy or process the full framebuffer. CPU readback
-is one pixel per requested frame, at most one outstanding. It remains a GPU
-renderer feature; the atmosphere's TS/WASM numerical cores are unchanged.
+timer. Turning it off disposes all owned resources. The clear-Sun path draws
+only the composite. With potential blockers, it adds one depth draw per
+candidate mesh and a one-pixel reduction. The one-pixel diagnostic readback
+is asynchronous on WebGL 2 and WebGPU, with at most one outstanding. The
+composite uses local quads without copying the framebuffer.
 
 Babylon references: [DepthRenderer](https://github.com/BabylonJS/Documentation/blob/master/content/features/featuresDeepDive/materials/advanced/depthValuesDepthRenderer.md),
 [asynchronous texture reads on WebGPU](https://github.com/BabylonJS/Documentation/blob/master/content/setup/support/webGPU/webGPUBreakingChanges.md).
@@ -986,7 +987,7 @@ Every parameter has one home.
 | | `sky.exposure.adaptation` | ratio, 0 to 1; shown when metered | 0.75 |
 | | `sky.exposure.groundMeterAltitude` | km, 0 to 200, one track; shown when metered | 20 to 100 |
 | | `sky.exposure.ev100` | EV, −12 to 20; shown when fixed | 9.7 |
-| | `sky.exposure.lensFlare` | Off, Glare, Flare; Sun only, off in XR | Off |
+| | `sky.exposure.lensFlare` | Off, Glare, Flare; Sun only, off in XR | Flare |
 | | `renderer.exposureEV` | EV, −16 to 16 | 0 |
 
 Each default's reason is in the [catalogue](../../src/settings/catalogue/sky.ts).

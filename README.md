@@ -17,7 +17,7 @@ This repository owns the solar and lunar position models, the clear-atmosphere a
 | `@foss-earth/sky/sky-TS` | The TypeScript sky core that the WebAssembly builds must match: tables, atmosphere and the worker evaluation. |
 | `@foss-earth/sky/sky-WASM`, `/sky-WASM/shared`, `/sky-WASM/helper` | Its Rust/WebAssembly twin, single-threaded or shared-memory with helper threads, for workers only. `/sky-WASM/wasm` and `/sky-WASM/shared/wasm` are the binaries. See [sky-WASM](sky-WASM/README.md). |
 
-The pure and panel exports create no renderer, read no browser globals on import, and import no React, Babylon, engine or application code. Panel DOM is created only when a factory is called. UI registry types are type-only imports. The optional Babylon entry needs the public `@foss-earth/ui` contract and `@babylonjs/core` 8.56.2 as peer dependencies (both optional in `package.json`).
+The pure and panel exports create no renderer, read no browser globals on import, and import no React, Babylon, engine or application code. Panel DOM is created only when a factory is called. UI registry types are type-only imports. The optional Babylon entry needs the public `@g-ai/3d-ui` contract and `@babylonjs/core` 8.56.2 as peer dependencies (both optional in `package.json`).
 
 ## Using it from a host app
 

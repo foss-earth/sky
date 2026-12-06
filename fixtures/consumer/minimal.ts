@@ -1,6 +1,6 @@
 import { solarPosition, solarEphemeris, observerAt, computeSkyIllumination, createAtmosphere, fixedTimeValues, type SkyEcefToGeodetic } from "@foss-earth/sky";
 import { SKY_PARAMETERS, SKY_SECTION_TITLES } from "@foss-earth/sky/settings";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { bindSkyReadingsAndNotes, createSkyRuntime, createGroundLightProbe, createStarField, type SkyRuntimeOptions, type GroundLightProbeOptions } from "@foss-earth/sky/babylon";
 import { createSkyPanel, createDateTimePanel, type SkyDateTimeUiPorts } from "@foss-earth/sky/panels";
 const fromEcef: SkyEcefToGeodetic = () => ({ latRad: 0, lonRad: 0, altMeters: 500 });

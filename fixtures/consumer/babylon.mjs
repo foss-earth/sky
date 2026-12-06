@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 const workspaceRoot = path.dirname(fileURLToPath(import.meta.url)) + path.sep;
 registerHooks({ resolve(specifier, context, nextResolve) { const resolved = nextResolve(specifier, context); if (resolved.url.startsWith("file:") && !fileURLToPath(resolved.url).startsWith(workspaceRoot)) throw new Error(`Dependency escaped consumer: ${specifier}`); return resolved; } });
-const { NullEngine, Scene } = await import("@babylonjs/core"); const { createSettingsRegistry } = await import("@foss-earth/ui/settings"); const { SKY_PARAMETERS } = await import("@foss-earth/sky/settings"); const { bindSkyReadingsAndNotes, createSkyRuntime } = await import("@foss-earth/sky/babylon");
+const { NullEngine, Scene } = await import("@babylonjs/core"); const { createSettingsRegistry } = await import("@g-ai/3d-ui/settings"); const { SKY_PARAMETERS } = await import("@foss-earth/sky/settings"); const { bindSkyReadingsAndNotes, createSkyRuntime } = await import("@foss-earth/sky/babylon");
 const engine = new NullEngine(); const scene = new Scene(engine); let runtime, detach;
 try {
   const settings = createSettingsRegistry({ storage: null }); settings.register(SKY_PARAMETERS); settings.set("sky.model", "off"); let frames = 0;

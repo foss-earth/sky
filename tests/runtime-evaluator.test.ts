@@ -1,6 +1,6 @@
 import { FreeCamera, Matrix, Mesh, NullEngine, Scene, Vector3, VertexBuffer } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { createSkyRuntime, type SkyRuntime, type SkyRuntimeOptions } from "../src/babylon/index.js";
 import { createSkyEvaluationState, type SkyEvaluationRequest, type SkyEvaluationResult } from "../src/skyEvaluation.js";
@@ -63,6 +63,36 @@ const drawn = (scene: Scene) => {
 };
 
 describe("Sky runtime with its evaluation away from the page", () => {
+  it("presents an orbital jump in the same frame and never reapplies the old worker result", async () => {
+    const away = inProcess(true);
+    let height = 420_000;
+    const worker = harness({
+      evaluator: away.evaluator,
+      ecefToGeodetic: () => ({ latRad: 0, lonRad: 0, altMeters: height }),
+    });
+    worker.sky.update();
+    away.answer();
+    await settle();
+    worker.sky.update();
+    expect(worker.sky.getEnvironment()?.illumination.observer.altitudeMeters).toBe(height);
+
+    // Ordinary camera motion requests work without waiting on the main thread.
+    height += 5000;
+    worker.sky.update();
+    expect(away.sent).toHaveLength(2);
+    expect(worker.sky.getEnvironment()?.illumination.observer.altitudeMeters).toBe(420_000);
+
+    height = 17_838_000;
+    worker.sky.update();
+    expect(worker.sky.getEnvironment()?.illumination.observer.altitudeMeters).toBe(height);
+    const dome = drawn(worker.scene);
+    away.answer();
+    await settle();
+    worker.sky.update();
+    expect(worker.sky.getEnvironment()?.illumination.observer.altitudeMeters).toBe(height);
+    expect(drawn(worker.scene)).toEqual(dome);
+  });
+
   it("matches all 9,096 GPU star colours in fixed/metered exposure and rejects a midflight exposure/FOV stamp", async () => {
     const catalogue = await loadStarCatalogue(), loadStars = async () => catalogue;
     let world = Matrix.Identity();
@@ -70,8 +100,11 @@ describe("Sky runtime with its evaluation away from the page", () => {
     const page = harness({ loadStars, getWorldMatrix }), away = inProcess(true), worker = harness({ loadStars, getWorldMatrix, evaluator: away.evaluator });
     for (const h of [page, worker]) h.settings.setMany({ "sky.stars.mode": "catalogue", "sky.stars.limitingMagnitude": 8.1,
       "sky.exposure.mode": "fixed", "sky.exposure.ev100": -8, "sky.time.utcHours": 0 });
-    const compare = () => {
-      expect(worker.sky.getEnvironment()?.stars?.stars).toBe(9096);
+    const compare = (expectedStars?: number) => {
+      const workerStars = worker.sky.getEnvironment()?.stars?.stars;
+      expect(workerStars).toBe(page.sky.getEnvironment()?.stars?.stars);
+      if (expectedStars !== undefined) expect(workerStars).toBe(expectedStars);
+      else expect(workerStars).toBeGreaterThan(0);
       for (const kind of [VertexBuffer.PositionKind, VertexBuffer.ColorKind]) {
         const a = new Float32Array((page.scene.getMeshByName("sky-stars") as Mesh).getVerticesData(kind)!);
         const b = new Float32Array((worker.scene.getMeshByName("sky-stars") as Mesh).getVerticesData(kind)!);
@@ -79,19 +112,19 @@ describe("Sky runtime with its evaluation away from the page", () => {
       }
     };
     for (let frame = 0; frame < 6; frame++) { page.sky.update(); worker.sky.update(); away.answer(); await settle(); }
-    worker.sky.update(); compare(); expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("worker");
+    worker.sky.update(); compare(9096); expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("worker");
     const beforeRotation = new Float32Array((worker.scene.getMeshByName("sky-stars") as Mesh).getVerticesData(VertexBuffer.PositionKind)!);
     world = Matrix.RotationYawPitchRoll(0.4, -0.2, 0.1);
-    page.sky.update(); worker.sky.update(); compare();
+    page.sky.update(); worker.sky.update(); compare(9096);
     expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("worker");
     expect((worker.scene.getMeshByName("sky-stars") as Mesh).getVerticesData(VertexBuffer.PositionKind)).not.toEqual(beforeRotation);
-    away.answer(); await settle(); worker.sky.update(); compare();
+    away.answer(); await settle(); worker.sky.update(); compare(9096);
     for (const h of [page, worker]) { h.settings.set("sky.time.utcHours", 1); h.sky.update(); }
     const sent = away.sent.at(-1)!.stars!;
     expect("generation" in sent && sent.catalogue === undefined).toBe(true);
     // The reply's colors were computed for the old exposure and pixel solid angle.
     for (const h of [page, worker]) { h.settings.set("sky.exposure.ev100", -7); h.scene.activeCamera!.fov *= 1.2; h.sky.update(); }
-    away.answer(); await settle(); worker.sky.update(); compare();
+    away.answer(); await settle(); worker.sky.update(); compare(9096);
     expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("page");
     for (const [index, adaptation, min, max] of [[0, 0.75, 1, 16], [1, 1, -12, 20], [2, 0.2, 12, 14]] as const) {
       for (const h of [page, worker]) { h.settings.setMany({ "sky.time.utcHours": 2 + index, "sky.exposure.mode": "metered",
@@ -106,10 +139,10 @@ describe("Sky runtime with its evaluation away from the page", () => {
   it("matches the star colours where the meter reads partly the ground below", async () => {
     const catalogue = await loadStarCatalogue(), loadStars = async () => catalogue;
     // 40 km up at dusk: a quarter of the way, by default, from the light at the viewpoint to that on the ground below,
-    // and the stars halfway from the scene's exposure to the darkest.
+    // and the stars partway lifted towards the darkest metered exposure.
     const ecefToGeodetic = () => ({ latRad: 0, lonRad: 0, altMeters: 40_000 });
     const page = harness({ loadStars, ecefToGeodetic }), away = inProcess(true), worker = harness({ loadStars, ecefToGeodetic, evaluator: away.evaluator });
-    for (const h of [page, worker]) h.settings.setMany({ "sky.stars.mode": "catalogue", "sky.time.utcHours": 18 });
+    for (const h of [page, worker]) h.settings.setMany({ "sky.stars.mode": "catalogue", "sky.time.utcHours": 18.16 });
     for (let frame = 0; frame < 6; frame++) { page.sky.update(); worker.sky.update(); away.answer(); await settle(); }
     worker.sky.update();
     const sky = worker.sky.getEnvironment()!;
@@ -122,6 +155,51 @@ describe("Sky runtime with its evaluation away from the page", () => {
       const b = new Float32Array((worker.scene.getMeshByName("sky-stars") as Mesh).getVerticesData(kind)!);
       expect(Buffer.compare(Buffer.from(a.buffer), Buffer.from(b.buffer))).toBe(0);
     }
+  });
+
+  it("brightens orbital stars when Earth hides the Sun in optimized mode and keeps them at scene EV in physical mode", async () => {
+    const catalogue = await loadStarCatalogue(), loadStars = async () => catalogue;
+    const ecefToGeodetic = () => ({ latRad: 0, lonRad: 0, altMeters: 400_000 });
+    const page = harness({ loadStars, ecefToGeodetic }), away = inProcess(true), worker = harness({ loadStars, ecefToGeodetic, evaluator: away.evaluator });
+    const advance = async () => {
+      for (let frame = 0; frame < 6; frame++) { page.sky.update(); worker.sky.update(); away.answer(); await settle(); }
+      worker.sky.update();
+    };
+    // Orbital day (noon at 0°E): optimized lifts stars partway above scene EV; physical keeps them at scene EV (invisible).
+    for (const h of [page, worker]) h.settings.setMany({ "sky.stars.mode": "catalogue", "sky.stars.exposure": "optimized", "sky.time.utcHours": 12 });
+    await advance();
+    const optDay = worker.sky.getEnvironment()!;
+    expect(optDay.ev100).toBeGreaterThan(14);
+    expect(optDay.starEv100).toBeGreaterThan(1);
+    expect(optDay.starEv100).toBeLessThan(optDay.ev100);
+    expect(optDay.stars).toMatchObject({ atmosphere: "worker", visible: true });
+    expect(page.sky.getEnvironment()).toMatchObject({ ev100: optDay.ev100, starEv100: optDay.starEv100 });
+
+    // Orbital night (midnight at 0°E, Sun behind Earth): stars brighten to scene EV 1.0 in optimized mode.
+    for (const h of [page, worker]) h.settings.set("sky.time.utcHours", 0);
+    await advance();
+    const optNight = worker.sky.getEnvironment()!;
+    expect(optNight.ev100).toBe(1);
+    expect(optNight.starEv100).toBe(-3);
+    expect(optNight.starEv100).toBeLessThan(optDay.starEv100);
+    expect(optNight.stars).toMatchObject({ atmosphere: "worker", visible: true });
+    expect(page.sky.getEnvironment()).toMatchObject({ ev100: optNight.ev100, starEv100: optNight.starEv100 });
+
+    // Switch to physically faithful: orbital day shares scene EV (no stars drawn); orbital night draws stars at EV 1.0.
+    for (const h of [page, worker]) h.settings.setMany({ "sky.stars.exposure": "physical", "sky.time.utcHours": 12 });
+    await advance();
+    const physDay = worker.sky.getEnvironment()!;
+    expect(physDay.starEv100).toBe(physDay.ev100);
+    expect(physDay.stars?.visible).toBe(false);
+    expect(page.sky.getEnvironment()).toMatchObject({ ev100: physDay.ev100, starEv100: physDay.starEv100 });
+
+    for (const h of [page, worker]) h.settings.set("sky.time.utcHours", 0);
+    await advance();
+    const physNight = worker.sky.getEnvironment()!;
+    expect(physNight.ev100).toBe(1);
+    expect(physNight.starEv100).toBe(1);
+    expect(physNight.stars).toMatchObject({ atmosphere: "worker", visible: true });
+    expect(page.sky.getEnvironment()).toMatchObject({ ev100: physNight.ev100, starEv100: physNight.starEv100 });
   });
 
   it("uses only the current illumination's star batch and falls back exactly after selection changes or worker retirement", async () => {

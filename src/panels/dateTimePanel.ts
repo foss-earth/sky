@@ -2,7 +2,7 @@ import { placeClockZone } from "./placeClock.js";
 const pad = (value: number, width: number): string => String(Math.abs(value)).padStart(width, "0");
 import { parseUtcDate } from "../skyState.js";
 import { TIME_TAB } from "../settings.js";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import {
   DAY_MS, HOUR_MS, dayLengthsHours, seasonInstants, solarClockMs, solarDay, solarDayStartMs, utcForSolarClockMs,
   type DayPart, type Season, type SolarDay,

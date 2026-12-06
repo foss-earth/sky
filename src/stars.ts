@@ -1,16 +1,22 @@
 import { SUN_MAGNITUDE_AT_1_AU } from "./lunarPosition.js";
 import { DELTA_T_SECONDS, solarPosition } from "./solarPosition.js";
+import { STAR_CATALOGUE_TIERS, type StarCatalogueTierInfo } from "./starCatalogueTiers/manifest.js";
 
 /**
  * The stars: the Bright Star Catalogue's positions, brightness and colour,
  * carried from J2000 to a date by proper motion and precession, and turned
  * with the Earth. Pure TypeScript, no renderer; the catalogue's 145 KB are
- * loaded only when stars are wanted.
+ * split into progressive magnitude tiers and loaded only as stars become
+ * visible.
  */
+
+export { STAR_CATALOGUE_TIERS, type StarCatalogueTierInfo };
 
 const RAD = Math.PI / 180;
 const ARCSEC = RAD / 3600;
 const J2000 = 2451545;
+/** Decoded hot memory per star across the 6 Float32Arrays (6 × 4 bytes). */
+const CATALOGUE_BYTES_PER_STAR = 24;
 
 export interface StarCatalogue {
   count: number;
@@ -25,7 +31,72 @@ export interface StarCatalogue {
   pmDecArcsec: Float32Array;
 }
 
-/** Reads the packed records of src/sky/starCatalogue.ts. */
+export interface StarCatalogueTierModule {
+  readonly STAR_RECORD_BYTES: number;
+  readonly STAR_TIER_RECORDS: string;
+}
+
+export type StarTierLoader = (tierIndex: number) => Promise<StarCatalogueTierModule>;
+
+export interface ProgressiveStarCatalogueStatus {
+  /** Number of contiguous decoded tiers currently held in hot memory (0..totalTiers). */
+  readonly loadedTiers: number;
+  /** Total number of progressive catalogue tiers. */
+  readonly totalTiers: number;
+  /** Number of stars currently held in the assembled hot catalogue. */
+  readonly loadedStars: number;
+  /** Faintest V magnitude covered by currently loaded tiers, or `-Infinity` if none loaded. */
+  readonly loadedMaxMagnitude: number;
+  /** Highest tier count currently in flight (0 when idle). */
+  readonly loadingTiers: number;
+  /** Whether any tier dynamic import is currently in flight. */
+  readonly loading: boolean;
+  /** Hot JS typed-array bytes held for decoded catalogue data. */
+  readonly hotBytes: number;
+}
+
+export interface ProgressiveStarCatalogueOptions {
+  /** Custom tier module loader; defaults to code-split dynamic ESM imports. */
+  loadTier?: StarTierLoader;
+  /** Invoked whenever the assembled hot catalogue grows or is trimmed. */
+  onChange?: (catalogue: StarCatalogue | null, status: ProgressiveStarCatalogueStatus) => void;
+}
+
+export interface ProgressiveStarCatalogue {
+  /** Current assembled hot catalogue for contiguous loaded tiers, or `null` if 0 tiers loaded. */
+  getCatalogue(): StarCatalogue | null;
+  /** Snapshot of loaded tiers, in-flight downloads, and hot JS array bytes. */
+  getStatus(): ProgressiveStarCatalogueStatus;
+  /**
+   * Dynamically imports only the tiers whose brightest star is `<= maxMagnitude`
+   * that are not already loaded, assembling the contiguous prefix.
+   */
+  ensureForMagnitude(maxMagnitude: number): Promise<StarCatalogue | null>;
+  /**
+   * Releases decoded faint tiers whose brightest star is `> maxMagnitude` from
+   * hot JS memory (and cancels/ignores any in-flight imports for them), shrinking
+   * the assembled `StarCatalogue` to compact typed arrays (or `null` when 0 tiers remain).
+   * Returns `true` if any hot tier or in-flight request was released.
+   */
+  trimToMagnitude(maxMagnitude: number): boolean;
+  /** Releases all decoded hot arrays and ignores any remaining in-flight loads. */
+  dispose(): void;
+}
+
+/** An empty star catalogue holding zero stars and zero hot typed-array bytes. */
+export function emptyStarCatalogue(): StarCatalogue {
+  return {
+    count: 0,
+    raDeg: new Float32Array(0),
+    decDeg: new Float32Array(0),
+    vmag: new Float32Array(0),
+    colourIndex: new Float32Array(0),
+    pmRaArcsec: new Float32Array(0),
+    pmDecArcsec: new Float32Array(0),
+  };
+}
+
+/** Reads the packed records of src/starCatalogue.ts or a single tier module. */
 export function decodeStarCatalogue(base64: string, recordBytes: number): StarCatalogue {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -53,11 +124,218 @@ export function decodeStarCatalogue(base64: string, recordBytes: number): StarCa
   return catalogue;
 }
 
+/** Static-specifier dynamic imports so Vite/ESM code-splits each magnitude tier into its own chunk. */
+function importStarTier(tierIndex: number): Promise<StarCatalogueTierModule> {
+  switch (tierIndex) {
+    case 0: return import("./starCatalogueTiers/tier0.js");
+    case 1: return import("./starCatalogueTiers/tier1.js");
+    case 2: return import("./starCatalogueTiers/tier2.js");
+    default: return Promise.reject(new RangeError(`Unknown star catalogue tier: ${tierIndex}`));
+  }
+}
+
+function mergeStarCatalogues(parts: readonly StarCatalogue[]): StarCatalogue {
+  if (parts.length === 0) return emptyStarCatalogue();
+  if (parts.length === 1) return parts[0];
+  let total = 0;
+  for (const part of parts) total += part.count;
+  const merged: StarCatalogue = {
+    count: total,
+    raDeg: new Float32Array(total),
+    decDeg: new Float32Array(total),
+    vmag: new Float32Array(total),
+    colourIndex: new Float32Array(total),
+    pmRaArcsec: new Float32Array(total),
+    pmDecArcsec: new Float32Array(total),
+  };
+  let offset = 0;
+  for (const part of parts) {
+    merged.raDeg.set(part.raDeg, offset);
+    merged.decDeg.set(part.decDeg, offset);
+    merged.vmag.set(part.vmag, offset);
+    merged.colourIndex.set(part.colourIndex, offset);
+    merged.pmRaArcsec.set(part.pmRaArcsec, offset);
+    merged.pmDecArcsec.set(part.pmDecArcsec, offset);
+    offset += part.count;
+  }
+  return merged;
+}
+
+/** Copies the prefix `0..count-1` into compact independent typed arrays so larger backing buffers can be GC'd. */
+function sliceStarCatalogue(catalogue: StarCatalogue, count: number): StarCatalogue {
+  if (count <= 0) return emptyStarCatalogue();
+  if (count >= catalogue.count) return catalogue;
+  return {
+    count,
+    raDeg: catalogue.raDeg.slice(0, count),
+    decDeg: catalogue.decDeg.slice(0, count),
+    vmag: catalogue.vmag.slice(0, count),
+    colourIndex: catalogue.colourIndex.slice(0, count),
+    pmRaArcsec: catalogue.pmRaArcsec.slice(0, count),
+    pmDecArcsec: catalogue.pmDecArcsec.slice(0, count),
+  };
+}
+
+/**
+ * Number of progressive catalogue tiers whose brightest star is at or brighter
+ * than `maxMagnitude`. Returns `0` when no star in the catalogue can show.
+ */
+export function requiredStarTierCount(maxMagnitude: number): number {
+  if (!Number.isFinite(maxMagnitude)) return maxMagnitude === Infinity ? STAR_CATALOGUE_TIERS.length : 0;
+  let needed = 0;
+  for (const tier of STAR_CATALOGUE_TIERS) {
+    if (tier.minMagnitude <= maxMagnitude) needed++;
+    else break;
+  }
+  return needed;
+}
+
+/**
+ * Dynamically imports only the tiers whose brightest star is `<= maxMagnitude`
+ * and returns an assembled `StarCatalogue` containing that prefix. Returns an
+ * empty `StarCatalogue` without importing any tier when `maxMagnitude` is
+ * brighter than the brightest star.
+ */
+export async function loadStarCatalogueForMagnitude(
+  maxMagnitude: number,
+  loadTier: StarTierLoader = importStarTier,
+): Promise<StarCatalogue> {
+  const needed = requiredStarTierCount(maxMagnitude);
+  if (needed === 0) return emptyStarCatalogue();
+  const modules = await Promise.all(Array.from({ length: needed }, (_, index) => loadTier(index)));
+  return mergeStarCatalogues(modules.map(module => decodeStarCatalogue(module.STAR_TIER_RECORDS, module.STAR_RECORD_BYTES)));
+}
+
+/**
+ * Stateful progressive star catalogue manager: fetches only magnitude tiers
+ * needed for the current exposure, incrementally assembles contiguous prefixes
+ * as tiers arrive, and releases decoded faint tiers from hot JS memory when
+ * exposure brightens.
+ */
+export function createProgressiveStarCatalogue(options: ProgressiveStarCatalogueOptions = {}): ProgressiveStarCatalogue {
+  const loadTier = options.loadTier ?? importStarTier;
+  const tierGenerations = STAR_CATALOGUE_TIERS.map(() => 0);
+  const pendingDecoded = new Map<number, StarCatalogue>();
+  const inFlight = new Map<number, { generation: number; promise: Promise<void> }>();
+  let loadedTiers = 0;
+  let assembled: StarCatalogue | null = null;
+  let disposed = false;
+
+  function hotBytes(): number {
+    let stars = assembled?.count ?? 0;
+    for (const part of pendingDecoded.values()) stars += part.count;
+    return stars * CATALOGUE_BYTES_PER_STAR;
+  }
+
+  function getStatus(): ProgressiveStarCatalogueStatus {
+    let loadingTiers = 0;
+    for (const tier of inFlight.keys()) loadingTiers = Math.max(loadingTiers, tier + 1);
+    return {
+      loadedTiers,
+      totalTiers: STAR_CATALOGUE_TIERS.length,
+      loadedStars: assembled?.count ?? 0,
+      loadedMaxMagnitude: loadedTiers > 0 ? STAR_CATALOGUE_TIERS[loadedTiers - 1].maxMagnitude : -Infinity,
+      loadingTiers,
+      loading: inFlight.size > 0,
+      hotBytes: hotBytes(),
+    };
+  }
+
+  function absorbContiguous(): boolean {
+    if (!pendingDecoded.has(loadedTiers)) return false;
+    const parts: StarCatalogue[] = assembled ? [assembled] : [];
+    while (pendingDecoded.has(loadedTiers)) {
+      parts.push(pendingDecoded.get(loadedTiers)!);
+      pendingDecoded.delete(loadedTiers);
+      loadedTiers++;
+    }
+    assembled = mergeStarCatalogues(parts);
+    return true;
+  }
+
+  function ensureTier(tierIndex: number): Promise<void> {
+    if (tierIndex < loadedTiers || pendingDecoded.has(tierIndex)) return Promise.resolve();
+    const existing = inFlight.get(tierIndex);
+    if (existing) return existing.promise;
+    const generation = tierGenerations[tierIndex];
+    const promise = loadTier(tierIndex).then(
+      module => {
+        if (inFlight.get(tierIndex)?.generation === generation) inFlight.delete(tierIndex);
+        if (disposed || tierGenerations[tierIndex] !== generation || tierIndex < loadedTiers) return;
+        pendingDecoded.set(tierIndex, decodeStarCatalogue(module.STAR_TIER_RECORDS, module.STAR_RECORD_BYTES));
+        if (absorbContiguous()) options.onChange?.(assembled, getStatus());
+      },
+      error => {
+        if (inFlight.get(tierIndex)?.generation === generation) inFlight.delete(tierIndex);
+        if (disposed || tierGenerations[tierIndex] !== generation) return;
+        throw error;
+      },
+    );
+    inFlight.set(tierIndex, { generation, promise });
+    return promise;
+  }
+
+  return {
+    getCatalogue: () => assembled,
+    getStatus,
+    async ensureForMagnitude(maxMagnitude: number): Promise<StarCatalogue | null> {
+      if (disposed) return null;
+      const needed = requiredStarTierCount(maxMagnitude);
+      if (needed <= loadedTiers) return assembled;
+      const waits: Array<Promise<void>> = [];
+      for (let tier = loadedTiers; tier < needed; tier++) waits.push(ensureTier(tier));
+      await Promise.all(waits);
+      return disposed ? null : assembled;
+    },
+    trimToMagnitude(maxMagnitude: number): boolean {
+      if (disposed) return false;
+      const keepTiers = requiredStarTierCount(maxMagnitude);
+      let released = loadedTiers > keepTiers;
+      for (let tier = keepTiers; tier < STAR_CATALOGUE_TIERS.length; tier++) {
+        if (inFlight.delete(tier)) {
+          tierGenerations[tier]++;
+          released = true;
+        }
+        if (pendingDecoded.delete(tier)) {
+          tierGenerations[tier]++;
+          released = true;
+        }
+      }
+      if (!released) return false;
+      if (loadedTiers > keepTiers) {
+        for (let tier = keepTiers; tier < loadedTiers; tier++) tierGenerations[tier]++;
+        if (keepTiers === 0) {
+          assembled = null;
+          loadedTiers = 0;
+        } else {
+          const keepCount = STAR_CATALOGUE_TIERS[keepTiers - 1].cumulativeCount;
+          assembled = assembled ? sliceStarCatalogue(assembled, Math.min(assembled.count, keepCount)) : null;
+          loadedTiers = keepTiers;
+        }
+        options.onChange?.(assembled, getStatus());
+      }
+      return true;
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      for (let tier = 0; tier < tierGenerations.length; tier++) tierGenerations[tier]++;
+      inFlight.clear();
+      pendingDecoded.clear();
+      assembled = null;
+      loadedTiers = 0;
+    },
+  };
+}
+
 let loading: Promise<StarCatalogue> | null = null;
 
-/** The catalogue, decoded once; the first call fetches its module. */
+/** The full catalogue, decoded once; the first call fetches its tier modules. */
 export function loadStarCatalogue(): Promise<StarCatalogue> {
-  loading ??= import("./starCatalogue.js").then(module => decodeStarCatalogue(module.STAR_RECORDS, module.STAR_RECORD_BYTES));
+  loading ??= loadStarCatalogueForMagnitude(Infinity).catch(error => {
+    loading = null;
+    throw error;
+  });
   return loading;
 }
 

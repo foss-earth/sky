@@ -1,6 +1,7 @@
 import { DEG_TO_RAD, RAD_TO_DEG } from "./units.js";
 import { ATMOSPHERE, radianceFanOf, radianceFanRowsOf, type Atmosphere, type Rgb } from "./atmosphere.js";
 import { MOONLIGHT_TINT, moonIlluminanceLux, moonViewFrom, type LunarEphemeris, type MoonView } from "./lunarPosition.js";
+import type { NightLightsExposureMode, StarExposureMode } from "./settings.js";
 import { refractionFormulaDeg, SPA_REFRACTION_CUTOFF_DEG, sunDirectionFrom, type SolarEphemeris } from "./solarPosition.js";
 
 /**
@@ -82,21 +83,110 @@ export function adaptEv100(meteredEv100: number, zenithEv100: number, adaptation
   return meteredEv100 >= zenithEv100 ? meteredEv100 : zenithEv100 - share * (zenithEv100 - meteredEv100);
 }
 
+/** Two-point curve mapping scene exposure (EV100) to star exposure (EV100). */
+export interface StarExposureCurve {
+  /** Scene EV of the dark-end and bright-end control points (`min <= max`). */
+  sceneEv: { min: number; max: number };
+  /** Star EV at the dark-end and bright-end control points (`min <= max`). Lower EV makes stars brighter. */
+  starEv: { min: number; max: number };
+}
+
+/** Default optimized two-point star curve: EV 0 at dark twilight/night (scene EV 4), lifted to EV 4 in bright sunlight (scene EV 16). */
+export const DEFAULT_STAR_EXPOSURE_CURVE: StarExposureCurve = {
+  sceneEv: { min: 4, max: 16 },
+  starEv: { min: 0, max: 4 },
+};
+
 /**
- * The exposure the stars are shown at. By day the scene's exposure shows no
- * star, at any height. Near the ground that is as it looks: the sky there is
- * far brighter than any star. But the sky thins with height, its brightness
- * halving with each 5 km or so, and above the air it is black beside a sunlit
- * planet. So between two heights the stars' exposure moves from the scene's,
- * at the lower, to the darkest exposure allowed, at the upper: a stop for
- * each equal step of height, which is what metering on the sky behind them
- * gives. Never brighter than the scene's exposure makes them below the lower
- * height, and at night, when the scene's is the darkest already, the same at
- * every height. Two equal heights make a step at that height.
+ * Reflected-light exposure of the sky background itself (ISO 2720, K = 12.5: EV = log2(8 L)),
+ * from its mean luminance in cd/m². Where the sky is dark (night, deep twilight, space), this
+ * falls well below the star curve; in a bright daytime sky, it naturally masks boosted stars
+ * without any altitude rule.
  */
-export function starEv100(sceneEv100: number, darkestEv100: number, altitudeMeters: number, fromMeters: number, toMeters: number): number {
-  const dark = Math.min(sceneEv100, darkestEv100);
-  return sceneEv100 + heightShare(altitudeMeters, fromMeters, toMeters) * (dark - sceneEv100);
+export function ev100ForSkyLuminance(skyLuminanceCdPerM2: number): number {
+  return Math.log2(Math.max(skyLuminanceCdPerM2, 1e-12) * 8);
+}
+
+/**
+ * Evaluates the two-point star exposure curve for a scene exposure, without sky-background masking.
+ * Between `sceneEv.min` and `sceneEv.max`, star exposure interpolates linearly in EV between
+ * `starEv.min` and `starEv.max`. Outside that span it continues with slope 1 (parallel to the
+ * physically faithful 1:1 line), so placing both points on `starEv = sceneEv` is exact 1:1 everywhere.
+ */
+export function starExposureCurveEv100(
+  sceneEv100: number,
+  curve: StarExposureCurve = DEFAULT_STAR_EXPOSURE_CURVE,
+): number {
+  const ordered = curve.sceneEv.min <= curve.sceneEv.max;
+  const x0 = ordered ? curve.sceneEv.min : curve.sceneEv.max;
+  const x1 = ordered ? curve.sceneEv.max : curve.sceneEv.min;
+  const y0 = ordered ? curve.starEv.min : curve.starEv.max;
+  const y1 = ordered ? curve.starEv.max : curve.starEv.min;
+  if (sceneEv100 <= x0) return y0 + (sceneEv100 - x0);
+  if (sceneEv100 >= x1) return y1 + (sceneEv100 - x1);
+  if (x1 <= x0) return y1;
+  return y0 + ((sceneEv100 - x0) / (x1 - x0)) * (y1 - y0);
+}
+
+/**
+ * The exposure the stars are shown at, independent of observer altitude.
+ * In `"physical"` mode, stars always share `sceneEv100`.
+ * In `"optimized"` mode, stars follow the two-point `curve`, masked by the sky's own
+ * reflected-light EV when a bright daytime sky sits behind them.
+ */
+export function starEv100(
+  sceneEv100: number,
+  skyLuminanceCdPerM2: number,
+  mode: StarExposureMode = "optimized",
+  curve: StarExposureCurve = DEFAULT_STAR_EXPOSURE_CURVE,
+): number {
+  if (mode === "physical") return sceneEv100;
+  const target = starExposureCurveEv100(sceneEv100, curve);
+  if (target >= sceneEv100) return target;
+  const skyFloor = Math.min(sceneEv100, ev100ForSkyLuminance(skyLuminanceCdPerM2));
+  return Math.max(target, skyFloor);
+}
+
+/** Two-point curve mapping scene exposure (EV100) to night-lights (street lighting) exposure (EV100). */
+export interface NightLightsExposureCurve {
+  /** Scene EV of the dark-end and bright-end control points (`min <= max`). */
+  sceneEv: { min: number; max: number };
+  /** Lamp EV at the dark-end and bright-end control points (`min <= max`). Lower EV makes street lights brighter. */
+  lightEv: { min: number; max: number };
+}
+
+/** Default optimized two-point night-lights curve: EV -2 at midnight ground exposure (scene EV 1), lifted to EV 0 in full sunlight (scene EV 16). */
+export const DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE: NightLightsExposureCurve = {
+  sceneEv: { min: 1, max: 16 },
+  lightEv: { min: -2, max: 0 },
+};
+
+/**
+ * Evaluates the two-point night-lights exposure curve for a scene exposure.
+ * Between `sceneEv.min` and `sceneEv.max`, lamp exposure interpolates linearly in EV between
+ * `lightEv.min` and `lightEv.max`. Outside that span it continues with slope 1 (parallel to the
+ * physically faithful 1:1 line), so placing both points on `lightEv = sceneEv` is exact 1:1 everywhere.
+ */
+export function nightLightsExposureCurveEv100(
+  sceneEv100: number,
+  curve: NightLightsExposureCurve = DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE,
+): number {
+  return starExposureCurveEv100(sceneEv100, { sceneEv: curve.sceneEv, starEv: curve.lightEv });
+}
+
+/**
+ * The exposure street and city lights are shown at, independent of observer altitude.
+ * In `"physical"` mode, night lights always share `sceneEv100`.
+ * In `"optimized"` mode, they follow the two-point `curve`; each place on Earth is already
+ * switched on/off locally by its solar photocell threshold (`sky.nightLights.switchIlluminance`).
+ */
+export function nightLightsEv100(
+  sceneEv100: number,
+  mode: NightLightsExposureMode = "optimized",
+  curve: NightLightsExposureCurve = DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE,
+): number {
+  if (mode === "physical") return sceneEv100;
+  return nightLightsExposureCurveEv100(sceneEv100, curve);
 }
 
 /**
@@ -117,24 +207,50 @@ export function heightShare(altitudeMeters: number, fromMeters: number, toMeters
  * is no longer so: the viewpoint stays in sunlight until the Sun is as far
  * below the ground's horizon as the horizon dips, 20° at 400 km, long after the
  * lamps below have come on. There the meter reads the light on level ground
- * below instead, as one meters the subject rather than the camera. `groundShare`
- * moves the reading between the two, in stops: 0 is the viewpoint's alone, 1 the
- * ground's.
+ * below instead. In space the ground reading widens to the visible disk.
+ * `groundShare` moves the reading between the low-altitude and ground meters,
+ * in stops.
  */
+/** Where low-altitude metered exposure reads: the viewpoint itself (legacy/globe default) or the zero-ellipsoid terrestrial surface reference below it. */
+export type SkyMeterPolicy = "viewpoint" | "terrestrial";
+
 export function meterEv100(
-  illumination: Pick<SkyIllumination, "meteredLux" | "zenithMeteredLux" | "groundIlluminance" | "zenithGroundLux">,
+  illumination: Pick<SkyIllumination, "meteredLux" | "zenithMeteredLux" | "groundIlluminance" | "zenithGroundLux">
+    & Partial<Pick<SkyIllumination, "terrestrialMeteredLux" | "zenithTerrestrialMeteredLux"
+      | "visibleGroundMeteredLux" | "zenithVisibleGroundMeteredLux">>,
   groundShare: number,
+  policy: SkyMeterPolicy = "viewpoint",
 ): { meteredEv100: number; zenithEv100: number } {
-  const viewpoint = ev100ForIlluminance(illumination.meteredLux);
-  const viewpointZenith = ev100ForIlluminance(illumination.zenithMeteredLux);
-  if (!(groundShare > 0)) return { meteredEv100: viewpoint, zenithEv100: viewpointZenith };
-  const ground = ev100ForIlluminance(luminance(illumination.groundIlluminance));
-  const groundZenith = ev100ForIlluminance(illumination.zenithGroundLux);
+  const useTerrestrial = policy === "terrestrial"
+    && illumination.terrestrialMeteredLux !== undefined
+    && illumination.zenithTerrestrialMeteredLux !== undefined;
+  const low = ev100ForIlluminance(useTerrestrial ? illumination.terrestrialMeteredLux! : illumination.meteredLux);
+  const lowZenith = ev100ForIlluminance(useTerrestrial ? illumination.zenithTerrestrialMeteredLux! : illumination.zenithMeteredLux);
+  if (!(groundShare > 0)) return { meteredEv100: low, zenithEv100: lowZenith };
+  const ground = ev100ForIlluminance(illumination.visibleGroundMeteredLux ?? luminance(illumination.groundIlluminance));
+  const groundZenith = ev100ForIlluminance(illumination.zenithVisibleGroundMeteredLux ?? illumination.zenithGroundLux);
   if (groundShare >= 1) return { meteredEv100: ground, zenithEv100: groundZenith };
   return {
-    meteredEv100: viewpoint + groundShare * (ground - viewpoint),
-    zenithEv100: viewpointZenith + groundShare * (groundZenith - viewpointZenith),
+    meteredEv100: low + groundShare * (ground - low),
+    zenithEv100: lowZenith + groundShare * (groundZenith - lowZenith),
   };
+}
+
+/** Keep headroom for the illuminated limb when the visible disk is mostly night. */
+export function adaptMeteredSkyEv100(
+  illumination: Pick<SkyIllumination, "observer" | "orbitalLimbLuminance">,
+  meter: ReturnType<typeof meterEv100>,
+  adaptation: number,
+  groundShare: number,
+): number {
+  const adapted = adaptEv100(meter.meteredEv100, meter.zenithEv100, adaptation);
+  const limb = illumination.orbitalLimbLuminance;
+  if (!(groundShare > 0) || limb === undefined || limb <= 0) return adapted;
+  const share = Math.min(1, groundShare) * orbitalMeterShare(illumination.observer.altitudeMeters);
+  // Leave room for the brighter ends of the color channels and for light
+  // returned by the terrain in front of the atmosphere.
+  const limbEv100 = ev100ForWhiteLuminance(limb / 0.75);
+  return adapted + share * Math.max(0, limbEv100 - adapted);
 }
 
 /** How far the horizon lies below the level seen from a height, degrees: none at the ground, 20° from 400 km. */
@@ -286,6 +402,32 @@ export interface SkyIllumination {
   zenithMeteredLux: number;
   /** The Sun's and the sky's light on level ground at sea level with the Sun overhead, lux: the same for a reading on the ground below. */
   zenithGroundLux: number;
+  /** Apparent-disk mean ground illuminance as seen from an orbital viewpoint, in lux. */
+  visibleGroundMeteredLux?: number;
+  /** Equivalent disk reading with the Sun directly overhead the subpoint. */
+  zenithVisibleGroundMeteredLux?: number;
+  /** A bright color-channel luminance on the orbital limb, cd/m². */
+  orbitalLimbLuminance?: number;
+  /** Unit vector to the Sun as refracted at the zero-ellipsoid surface directly below the observer, ECEF. */
+  surfaceSunDirection: Vec3;
+  /** Geometric unit vector to the Sun from the zero-ellipsoid surface directly below the observer, ECEF. */
+  surfaceSunGeometricDirection: Vec3;
+  /** The Sun's refracted elevation at the zero-ellipsoid surface directly below the observer, degrees. */
+  surfaceSunElevationDeg: number;
+  /** Direct sunlight on a surface facing the Sun at zero ellipsoid height below the observer, lux in each band. */
+  surfaceSunIlluminance: Rgb;
+  /** Diffuse sky light on a level surface at zero ellipsoid height below the observer (sunlit, moonlit and night sky), lux in each band. */
+  surfaceSkyIlluminance: Rgb;
+  /** Unit vector to the Moon as refracted at the zero-ellipsoid surface directly below the observer, or null when not modelled. */
+  surfaceMoonDirection: Vec3 | null;
+  /** Direct moonlight on a surface facing the Moon at zero ellipsoid height below the observer, lux in each band, or null. */
+  surfaceMoonDirectIlluminance: Rgb | null;
+  /** Incident meter reading at zero ellipsoid height below the observer (direct sun/moon + level diffuse sky), lux. */
+  terrestrialMeteredLux: number;
+  /** What the terrestrial incident meter reads at zero ellipsoid height with the Sun overhead, lux. */
+  zenithTerrestrialMeteredLux: number;
+  /** Reference datum height used by the terrestrial meter, m above the WGS84 ellipsoid (0). */
+  terrestrialReferenceHeightMeters: number;
   /** The night sky's own luminance, added above the horizon, cd/m². */
   nightLuminance: number;
 }
@@ -298,13 +440,89 @@ export interface SkyIlluminationOptions {
 }
 
 /** The light of a body above the air, in each band, reaching level ground at sea level under it: its own and the sky's, per unit. */
-function groundLightPerUnit(atmosphere: Atmosphere, mu: number, out: Rgb): Rgb {
-  const sky: Rgb = [0, 0, 0];
+function groundLightPerUnit(atmosphere: Atmosphere, mu: number, out: Rgb, sky: Rgb = [0, 0, 0]): Rgb {
   atmosphere.sunTransmittance(0, mu, out);
   atmosphere.groundSkyIrradiance(mu, sky);
   const direct = Math.max(0, mu);
   for (let band = 0; band < 3; band++) out[band] = out[band] * direct + sky[band];
   return out;
+}
+
+// Three-point Gauss–Legendre quadrature in normalized disk area (squared impact radius).
+const DISK_RINGS = [
+  { impact: Math.sqrt(0.5 - Math.sqrt(0.15)), weight: 5 / 18 },
+  { impact: Math.SQRT1_2, weight: 4 / 9 },
+  { impact: Math.sqrt(0.5 + Math.sqrt(0.15)), weight: 5 / 18 },
+] as const;
+
+// Cosines of eight equal azimuths around the axis to the body, with duplicate samples combined.
+const DISK_AZIMUTHS = [
+  { cosine: 1, weight: 1 }, { cosine: Math.SQRT1_2, weight: 2 }, { cosine: 0, weight: 2 },
+  { cosine: -Math.SQRT1_2, weight: 2 }, { cosine: -1, weight: 1 },
+] as const;
+
+interface GroundMeterMoon {
+  direction: Vec3;
+  irradiance: Rgb;
+}
+
+function orbitalMeterShare(altitudeMeters: number): number {
+  return smoothstep(ATMOSPHERE.thicknessMeters, 2 * ATMOSPHERE.thicknessMeters, altitudeMeters);
+}
+
+function orbitalLimbLuminance(atmosphere: Atmosphere, altitudeMeters: number, muSun: number, solarLux: number, scratch: Rgb): number {
+  const radius = ATMOSPHERE.planetRadiusMeters;
+  const apparentRadius = radius / (radius + altitudeMeters);
+  // Sample 45 degrees around the limb from the Sun-facing tangent, leaving
+  // a localized forward-scattering glow out of the main exposure reading.
+  // Stay just to the sky side so rounding cannot pick a ground ray.
+  const mu = -Math.sqrt(1 - apparentRadius ** 2) + 1e-8;
+  const nu = mu * muSun + Math.SQRT1_2 * Math.sqrt((1 - mu ** 2) * (1 - muSun ** 2));
+  atmosphere.radiance(altitudeMeters, mu, muSun, nu, 16, scratch);
+  return Math.max(scratch[0], scratch[1], scratch[2]) * solarLux;
+}
+
+/** Mean light on the apparent disk of a spherical Earth, weighted by projected area. */
+function visibleGroundMeter(
+  atmosphere: Atmosphere,
+  observer: SkyObserver,
+  sunDirection: Vec3,
+  solarLux: number,
+  moon: GroundMeterMoon | null,
+  nightLux: number,
+): { lux: number; zenithLux: number } {
+  const radius = ATMOSPHERE.planetRadiusMeters;
+  const apparentRadius = radius / (radius + observer.altitudeMeters);
+  const muSun = Math.min(1, Math.max(-1, dot(observer.up, sunDirection)));
+  const sideSun = Math.sqrt(Math.max(0, 1 - muSun * muSun));
+  const muMoon = moon ? Math.min(1, Math.max(-1, dot(observer.up, moon.direction))) : 0;
+  const sideMoon = moon ? Math.sqrt(Math.max(0, 1 - muMoon * muMoon)) : 0;
+  const light: Rgb = [0, 0, 0];
+  const diffuse: Rgb = [0, 0, 0];
+  const lunarIrradiance = moon?.irradiance;
+  let lux = nightLux;
+  let zenithLux = 0;
+
+  for (const { impact, weight } of DISK_RINGS) {
+    // Subtract the view ray's angle at the eye from its angle at the spherical receiver.
+    const capAngle = Math.asin(impact) - Math.asin(impact * apparentRadius);
+    const up = Math.cos(capAngle);
+    const sideways = Math.sin(capAngle);
+    zenithLux += weight * solarLux * luminance(groundLightPerUnit(atmosphere, up, light, diffuse));
+    const azimuthWeight = weight / 8;
+    for (const { cosine, weight: count } of DISK_AZIMUTHS) {
+      const sunMu = up * muSun + sideways * sideSun * cosine;
+      let sample = solarLux * luminance(groundLightPerUnit(atmosphere, sunMu, light, diffuse));
+      if (lunarIrradiance) {
+        const moonMu = up * muMoon + sideways * sideMoon * cosine;
+        groundLightPerUnit(atmosphere, moonMu, light, diffuse);
+        for (let band = 0; band < 3; band++) light[band] *= lunarIrradiance[band];
+        sample += luminance(light);
+      }
+      lux += azimuthWeight * count * sample;
+    }
+  }
+  return { lux, zenithLux };
 }
 
 export function computeSkyIllumination(atmosphere: Atmosphere, ephemeris: SolarEphemeris, observer: SkyObserver, options: SkyIlluminationOptions): SkyIllumination {
@@ -320,11 +538,36 @@ export function computeSkyIllumination(atmosphere: Atmosphere, ephemeris: SolarE
   // A uniform sky of luminance L lights a level surface with π L.
   const nightLux = Math.PI * night;
   const skyIlluminance: Rgb = [scratch[0] * solarIlluminanceLux + nightLux, scratch[1] * solarIlluminanceLux + nightLux, scratch[2] * solarIlluminanceLux + nightLux];
-  groundLightPerUnit(atmosphere, muSun, scratch);
-  const groundIlluminance: Rgb = [scratch[0] * solarIlluminanceLux + nightLux, scratch[1] * solarIlluminanceLux + nightLux, scratch[2] * solarIlluminanceLux + nightLux];
+  // Surface reference at zero ellipsoid height directly below the observer: invariant to camera altitude.
+  const surfaceObserver: SkyObserver = observer.altitudeMeters === 0 ? observer : {
+    ...observer,
+    ecef: [
+      observer.ecef[0] - observer.altitudeMeters * observer.up[0],
+      observer.ecef[1] - observer.altitudeMeters * observer.up[1],
+      observer.ecef[2] - observer.altitudeMeters * observer.up[2],
+    ],
+    altitudeMeters: 0,
+  };
+  const surfaceSunGeometricDirection = sunDirectionFrom(ephemeris, surfaceObserver.ecef[0], surfaceObserver.ecef[1], surfaceObserver.ecef[2]);
+  const surfaceSun = placeInSky(surfaceSunGeometricDirection, surfaceObserver);
+  const surfaceMuSun = Math.sin(surfaceSun.elevationDeg * DEG_TO_RAD);
+  atmosphere.sunTransmittance(0, surfaceMuSun, scratch);
+  const surfaceSunIlluminance: Rgb = [scratch[0] * solarIlluminanceLux, scratch[1] * solarIlluminanceLux, scratch[2] * solarIlluminanceLux];
+  atmosphere.groundSkyIrradiance(surfaceMuSun, scratch);
+  const surfaceSkyIlluminance: Rgb = [scratch[0] * solarIlluminanceLux + nightLux, scratch[1] * solarIlluminanceLux + nightLux, scratch[2] * solarIlluminanceLux + nightLux];
+  const surfaceDirectScale = Math.max(0, surfaceMuSun);
+  const groundIlluminance: Rgb = [
+    surfaceSunIlluminance[0] * surfaceDirectScale + surfaceSkyIlluminance[0],
+    surfaceSunIlluminance[1] * surfaceDirectScale + surfaceSkyIlluminance[1],
+    surfaceSunIlluminance[2] * surfaceDirectScale + surfaceSkyIlluminance[2],
+  ];
 
+  const diskShare = orbitalMeterShare(altitude);
+  let orbitalMoon: GroundMeterMoon | null = null;
   // The Moon lights the Earth as a dim, redder Sun: its light passes the same air.
   let moon: SkyMoon | null = null;
+  let surfaceMoonDirection: Vec3 | null = null;
+  let surfaceMoonDirectIlluminance: Rgb | null = null;
   if (options.lunar) {
     const view = moonViewFrom(options.lunar, observer.ecef[0], observer.ecef[1], observer.ecef[2]);
     const placement = placeInSky(view.direction, observer);
@@ -338,10 +581,26 @@ export function computeSkyIllumination(atmosphere: Atmosphere, ephemeris: SolarE
     for (let band = 0; band < 3; band++) directIlluminance[band] = scratch[band] * extraterrestrial[band];
     atmosphere.skyIrradiance(altitude, muMoon, scratch);
     for (let band = 0; band < 3; band++) moonSky[band] = scratch[band] * extraterrestrial[band];
-    groundLightPerUnit(atmosphere, muMoon, scratch);
+
+    const surfaceMoonView = observer.altitudeMeters === 0 ? view : moonViewFrom(options.lunar, surfaceObserver.ecef[0], surfaceObserver.ecef[1], surfaceObserver.ecef[2]);
+    const surfaceMoonPlacement = observer.altitudeMeters === 0 ? placement : placeInSky(surfaceMoonView.direction, surfaceObserver);
+    const surfaceMuMoon = Math.sin(surfaceMoonPlacement.elevationDeg * DEG_TO_RAD);
+    const surfaceMoonLux = observer.altitudeMeters === 0
+      ? illuminanceLux
+      : moonIlluminanceLux(surfaceMoonView, PHOTOMETRY.solarIlluminanceLux) / (ephemeris.radiusVectorAu * ephemeris.radiusVectorAu);
+    const surfaceMoonExtra: Rgb = [surfaceMoonLux * MOONLIGHT_TINT[0], surfaceMoonLux * MOONLIGHT_TINT[1], surfaceMoonLux * MOONLIGHT_TINT[2]];
+    if (diskShare > 0) orbitalMoon = { direction: surfaceMoonView.direction, irradiance: surfaceMoonExtra };
+    surfaceMoonDirection = surfaceMoonPlacement.direction;
+    surfaceMoonDirectIlluminance = [0, 0, 0];
+    atmosphere.sunTransmittance(0, surfaceMuMoon, scratch);
+    for (let band = 0; band < 3; band++) surfaceMoonDirectIlluminance[band] = scratch[band] * surfaceMoonExtra[band];
+    atmosphere.groundSkyIrradiance(surfaceMuMoon, scratch);
+    const surfaceMoonDirectScale = Math.max(0, surfaceMuMoon);
     for (let band = 0; band < 3; band++) {
+      const surfaceMoonSkyBand = scratch[band] * surfaceMoonExtra[band];
       skyIlluminance[band] += moonSky[band];
-      groundIlluminance[band] += scratch[band] * extraterrestrial[band];
+      surfaceSkyIlluminance[band] += surfaceMoonSkyBand;
+      groundIlluminance[band] += surfaceMoonDirectIlluminance[band] * surfaceMoonDirectScale + surfaceMoonSkyBand;
     }
     moon = { ...placement, view, illuminanceLux, extraterrestrial, directIlluminance, skyIlluminance: moonSky };
   }
@@ -351,6 +610,10 @@ export function computeSkyIllumination(atmosphere: Atmosphere, ephemeris: SolarE
   atmosphere.skyIrradiance(altitude, 1, scratch);
   const zenithMeteredLux = (zenithDirect + luminance(scratch)) * solarIlluminanceLux;
   const zenithGroundLux = luminance(groundLightPerUnit(atmosphere, 1, scratch)) * solarIlluminanceLux;
+  const zenithTerrestrialMeteredLux = zenithGroundLux;
+  const disk = diskShare > 0 ? visibleGroundMeter(atmosphere, observer, surfaceSunGeometricDirection, solarIlluminanceLux, orbitalMoon, nightLux) : null;
+  const terrestrialMeteredLux = luminance(surfaceSunIlluminance) + luminance(surfaceSkyIlluminance)
+    + (surfaceMoonDirectIlluminance ? luminance(surfaceMoonDirectIlluminance) : 0);
   const reflect = atmosphere.parameters.groundAlbedo / Math.PI;
   return {
     utcMs: ephemeris.utcMs,
@@ -369,6 +632,21 @@ export function computeSkyIllumination(atmosphere: Atmosphere, ephemeris: SolarE
     meteredLux: luminance(sunIlluminance) + luminance(skyIlluminance) + (moon ? luminance(moon.directIlluminance) : 0),
     zenithMeteredLux,
     zenithGroundLux,
+    ...(disk && {
+      visibleGroundMeteredLux: luminance(groundIlluminance) * (1 - diskShare) + disk.lux * diskShare,
+      zenithVisibleGroundMeteredLux: zenithGroundLux + (disk.zenithLux - zenithGroundLux) * diskShare,
+      orbitalLimbLuminance: orbitalLimbLuminance(atmosphere, altitude, muSun, solarIlluminanceLux, scratch),
+    }),
+    surfaceSunDirection: surfaceSun.direction,
+    surfaceSunGeometricDirection,
+    surfaceSunElevationDeg: surfaceSun.elevationDeg,
+    surfaceSunIlluminance,
+    surfaceSkyIlluminance,
+    surfaceMoonDirection,
+    surfaceMoonDirectIlluminance,
+    terrestrialMeteredLux,
+    zenithTerrestrialMeteredLux,
+    terrestrialReferenceHeightMeters: 0,
     nightLuminance: night,
   };
 }
@@ -479,7 +757,7 @@ export function groundLightSine(table: Float32Array, illuminanceAboveAirLux: num
 
 /** Rows added around the Sun's height, as offsets in degrees, so its glow is not left to the horizon's rows. */
 const SUN_ROW_OFFSETS_DEG = [-12, -6, -3, -1.2, 0, 1.2, 3, 6, 12] as const;
-/** Triangles of the Sun's disc. */
+/** Vertices around the Sun's disc. */
 const SUN_DISC_SEGMENTS = 20;
 /**
  * The Moon's disc: rings and segments of vertices, each coloured by the
@@ -535,10 +813,11 @@ export function createSkyDomeGeometry(layout: SkyDomeLayout): SkyDomeGeometry {
   const rows = zenithSamples + 1 + SUN_ROW_OFFSETS_DEG.length;
   const columns = azimuthSamples * 2;
   const gridVertices = rows * columns;
-  const moonDiscStart = gridVertices + SUN_DISC_SEGMENTS + 1;
+  const moonDiscStart = gridVertices + SUN_DISC_SEGMENTS;
   const vertexCount = moonDiscStart + MOON_DISC_VERTICES;
+  const sunTriangles = SUN_DISC_SEGMENTS - 2;
   const moonTriangles = MOON_DISC.segments * (1 + 2 * (MOON_DISC.rings - 1));
-  const indices = new Uint32Array((rows - 1) * columns * 6 + SUN_DISC_SEGMENTS * 3 + moonTriangles * 3);
+  const indices = new Uint32Array((rows - 1) * columns * 6 + (sunTriangles + moonTriangles) * 3);
   let at = 0;
   for (let row = 0; row < rows - 1; row++) {
     for (let column = 0; column < columns; column++) {
@@ -550,12 +829,13 @@ export function createSkyDomeGeometry(layout: SkyDomeLayout): SkyDomeGeometry {
       indices[at++] = b; indices[at++] = c; indices[at++] = d;
     }
   }
-  // The Sun's disc, then the Moon's, so each is drawn over the sky behind it.
-  for (let segment = 0; segment < SUN_DISC_SEGMENTS; segment++) {
+  // The Sun's uniform disc can use a rim vertex as the fan's root.
+  for (let segment = 1; segment <= sunTriangles; segment++) {
     indices[at++] = gridVertices;
-    indices[at++] = gridVertices + 1 + segment;
-    indices[at++] = gridVertices + 1 + ((segment + 1) % SUN_DISC_SEGMENTS);
+    indices[at++] = gridVertices + segment;
+    indices[at++] = gridVertices + segment + 1;
   }
+  // Draw the Moon after the Sun, with interior rings for the lunar phase.
   const ring = (index: number, segment: number): number => moonDiscStart + 1 + (index - 1) * MOON_DISC.segments + (segment % MOON_DISC.segments);
   for (let segment = 0; segment < MOON_DISC.segments; segment++) {
     indices[at++] = moonDiscStart;
@@ -830,22 +1110,16 @@ export function fillSkyDome(dome: SkyDomeGeometry, atmosphere: Atmosphere, illum
     illumination.sunIlluminance[2] / solidAngle + sample[2] * scale,
   ];
   const tangent = Math.tan(ATMOSPHERE.sunAngularRadius);
-  for (let vertex = 0; vertex <= SUN_DISC_SEGMENTS; vertex++) {
-    // The centre, then the rim: the Sun's direction is (sinSun, muSun, 0) here.
-    let x = sinSun, y = muSun, z = 0;
-    if (vertex > 0) {
-      const around = ((vertex - 1) / SUN_DISC_SEGMENTS) * 2 * Math.PI;
-      // Two directions across the line of sight: sideways, and upwards along the meridian.
-      const side = Math.sin(around) * tangent;
-      const lift = Math.cos(around) * tangent;
-      x += lift * -muSun;
-      y += lift * sinSun;
-      z += side;
-      const length = Math.hypot(x, y, z);
-      x /= length; y /= length; z /= length;
-    }
+  for (let vertex = 0; vertex < SUN_DISC_SEGMENTS; vertex++) {
+    const around = (vertex / SUN_DISC_SEGMENTS) * 2 * Math.PI;
+    // Offset sideways and up the meridian from (sinSun, muSun, 0).
+    const side = Math.sin(around) * tangent;
+    const lift = Math.cos(around) * tangent;
+    const x = sinSun + lift * -muSun;
+    const y = muSun + lift * sinSun;
+    const length = Math.hypot(x, y, side);
     const index = (discStart + vertex) * 3;
-    dome.directions[index] = x; dome.directions[index + 1] = y; dome.directions[index + 2] = z;
+    dome.directions[index] = x / length; dome.directions[index + 1] = y / length; dome.directions[index + 2] = side / length;
     dome.luminances[index] = disc[0]; dome.luminances[index + 1] = disc[1]; dome.luminances[index + 2] = disc[2];
   }
 

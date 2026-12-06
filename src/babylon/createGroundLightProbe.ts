@@ -2,6 +2,7 @@ import { Camera, Constants, FreeCamera, RenderTargetTexture, Vector3, type Abstr
 import type { Rgb } from "../atmosphere.js";
 import { DISPLAY_GAMMA } from "../units.js";
 import { cleanupAll } from "./cleanup.js";
+import { readRenderTargetPixels } from "./readRenderTargetPixels.js";
 
 /** The probe's near plane, m: an aircraft's belly is a metre or two above the runway it stands on. */
 const PROBE_NEAR_METERS = 0.1;
@@ -72,30 +73,6 @@ export function meanGroundRadiance(pixels: ArrayLike<number>, size: number, fiel
   return [sum[0] / weights / compensation, sum[1] / weights / compensation, sum[2] / weights / compensation];
 }
 
-type ReadableEngine = {
-  isWebGPU?: boolean;
-  webGLVersion?: number;
-  _gl?: WebGL2RenderingContext;
-  _readPixelsAsync?(x: number, y: number, w: number, h: number, format: number, type: number, out: ArrayBufferView): Promise<ArrayBufferView> | null;
-  bindFramebuffer(target: unknown): void;
-  unBindFramebuffer(target: unknown): void;
-};
-
-/** WebGL 2 reads through a pixel buffer and a fence, so the CPU never waits for the GPU; WebGPU's own read is asynchronous; WebGL 1 has only the read that waits. */
-function defaultReadPixels(target: RenderTargetTexture, buffer: Uint8Array): Promise<ArrayBufferView | null> | null {
-  const engine = target.getScene()?.getEngine() as unknown as ReadableEngine | undefined;
-  const renderTarget = target.renderTarget;
-  if (engine && !engine.isWebGPU && (engine.webGLVersion ?? 1) >= 2 && engine._readPixelsAsync && engine._gl && renderTarget) {
-    engine.bindFramebuffer(renderTarget);
-    const gl = engine._gl;
-    const reading = engine._readPixelsAsync(0, 0, target.getSize().width, target.getSize().height, gl.RGBA, gl.UNSIGNED_BYTE, buffer);
-    engine.unBindFramebuffer(renderTarget);
-    return reading;
-  }
-  // Babylon's own buffer here: on WebGPU it reads rows padded to 256 bytes, and copies only what fits of them into a caller's.
-  return target.readPixels() as Promise<ArrayBufferView | null> | null;
-}
-
 /**
  * The light the ground sends up, as the ground itself shows it: a small
  * image rendered from a point looking straight down, only the ground and the
@@ -107,7 +84,7 @@ function defaultReadPixels(target: RenderTargetTexture, buffer: Uint8Array): Pro
 export function createGroundLightProbe(options: GroundLightProbeOptions): GroundLightProbe {
   const { scene } = options;
   const clock = options.clock;
-  const readPixels = options.readPixels ?? defaultReadPixels;
+  const readPixels = options.readPixels ?? readRenderTargetPixels;
   const camera = new FreeCamera("sky-ground-probe-camera", Vector3.Zero(), scene, false);
   camera.fovMode = Camera.FOVMODE_VERTICAL_FIXED;
   camera.minZ = PROBE_NEAR_METERS;

@@ -1,5 +1,18 @@
 import type { Atmosphere, Rgb } from "./atmosphere.js";
-import { adaptEv100, heightShare, meterEv100, starEv100, whiteLuminanceForEv100, type SkyIllumination, type SkyObserver } from "./skyState.js";
+import type { StarExposureMode } from "./settings.js";
+import {
+  DEFAULT_STAR_EXPOSURE_CURVE,
+  adaptMeteredSkyEv100,
+  heightShare,
+  luminance,
+  meterEv100,
+  starEv100,
+  whiteLuminanceForEv100,
+  type SkyIllumination,
+  type SkyMeterPolicy,
+  type SkyObserver,
+  type StarExposureCurve,
+} from "./skyState.js";
 import { starIlluminanceLux, starTint, type Matrix3 } from "./stars.js";
 import { DISPLAY_GAMMA } from "./units.js";
 
@@ -24,9 +37,14 @@ export interface StarColorPresentation {
   ev100: number;
   adaptation: number;
   meterRange: { min: number; max: number } | null;
-  daylightAltitude: { min: number; max: number } | null;
+  /** `sky.stars.exposure`; absent defaults to `"optimized"`. */
+  starExposure?: StarExposureMode;
+  /** Two-point curve (`sky.stars.curveSceneEv`, `sky.stars.curveStarEv`); absent defaults to `DEFAULT_STAR_EXPOSURE_CURVE`. */
+  starCurve?: StarExposureCurve | null;
   /** `sky.exposure.groundMeterAltitude`, km; absent or null meters at the viewpoint at every height. */
   groundMeterAltitude?: { min: number; max: number } | null;
+  /** `sky.exposure.meterPolicy`; absent defaults to `"viewpoint"`. */
+  meterPolicy?: SkyMeterPolicy;
   sizePx: number;
   pixelAngle: number;
   imageMean: number;
@@ -45,11 +63,12 @@ export function starColorToValue(illumination: SkyIllumination, presentation: St
   let ev100 = p.ev100;
   if (p.mode !== "fixed") {
     const heights = p.groundMeterAltitude;
-    const meter = meterEv100(illumination, heights ? heightShare(illumination.observer.altitudeMeters, heights.min * 1000, heights.max * 1000) : 0);
-    ev100 = adaptEv100(meter.meteredEv100, meter.zenithEv100, p.adaptation);
+    const groundShare = heights ? heightShare(illumination.observer.altitudeMeters, heights.min * 1000, heights.max * 1000) : 0;
+    const meter = meterEv100(illumination, groundShare, p.meterPolicy ?? "viewpoint");
+    ev100 = adaptMeteredSkyEv100(illumination, meter, p.adaptation, groundShare);
     if (p.meterRange) ev100 = ev100 < p.meterRange.min ? p.meterRange.min : ev100 > p.meterRange.max ? p.meterRange.max : ev100;
-    if (p.meterRange && p.daylightAltitude) ev100 = starEv100(ev100, p.meterRange.min, illumination.observer.altitudeMeters,
-      p.daylightAltitude.min * 1000, p.daylightAltitude.max * 1000);
+    const skyLuminance = luminance(illumination.skyIlluminance) / Math.PI;
+    ev100 = starEv100(ev100, skyLuminance, p.starExposure ?? "optimized", p.starCurve ?? DEFAULT_STAR_EXPOSURE_CURVE);
   }
   const scale = 1 / whiteLuminanceForEv100(ev100);
   const half = (p.sizePx / 2) * p.pixelAngle;

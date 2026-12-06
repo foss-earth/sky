@@ -5,9 +5,9 @@ import { ATMOSPHERE, createAtmosphere, type Rgb } from "./atmosphere.js";
 import { lunarEphemeris } from "./lunarPosition.js";
 import { solarEphemeris, solarPosition, spaRefractionDeg } from "./solarPosition.js";
 import {
-  adaptEv100, computeSkyIllumination, createSkyDomeGeometry, drawnRefractionDeg, ev100ForIlluminance, ev100ForWhiteLuminance,
+  adaptEv100, adaptMeteredSkyEv100, computeSkyIllumination, createSkyDomeGeometry, drawnRefractionDeg, ev100ForIlluminance, ev100ForWhiteLuminance,
   fillSkyDome, groundLightAt, groundLightSine, groundLightTable, heightShare, horizonDipDeg, luminance, meterEv100, observerFromGeodetic, PHOTOMETRY,
-  standardAtmosphere, starEv100, whiteLuminanceForEv100, type SkyObserver,
+  DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE, DEFAULT_STAR_EXPOSURE_CURVE, ev100ForSkyLuminance, nightLightsEv100, nightLightsExposureCurveEv100, standardAtmosphere, starEv100, starExposureCurveEv100, whiteLuminanceForEv100, type SkyObserver,
 } from "./skyState.js";
 
 const atmosphere = createAtmosphere({ aerosolOpticalDepth: 0.1, groundAlbedo: 0.2 });
@@ -61,24 +61,57 @@ describe("exposure", () => {
     expect(adaptEv100(8, 16, -1)).toBe(16);
   });
 
-  it("shows the stars at the scene's exposure near the ground and at the darkest above the air, a stop for each equal step of height between", () => {
-    // By day, EV 15 for the scene and EV 1 the darkest allowed, between the ground and 80 km.
-    const at = (meters: number) => starEv100(15, 1, meters, 0, 80_000);
-    expect(at(0)).toBe(15);
-    expect(at(20_000)).toBe(11.5);
-    expect(at(40_000)).toBe(8);
-    expect(at(80_000)).toBe(1);
-    expect(at(400_000)).toBe(1);
-    expect(at(-50)).toBe(15);
-    // From a lower height than the ground's: unchanged below it.
-    expect(starEv100(15, 1, 15_000, 20_000, 80_000)).toBe(15);
-    expect(starEv100(15, 1, 50_000, 20_000, 80_000)).toBe(8);
-    // At night the scene's exposure is the darkest already: the same at every height, and never brighter than the scene's.
-    expect(starEv100(1, 1, 40_000, 0, 80_000)).toBe(1);
-    expect(starEv100(0.5, 1, 400_000, 0, 80_000)).toBe(0.5);
-    // Two equal heights make a step.
-    expect(starEv100(15, 1, 99_999, 100_000, 100_000)).toBe(15);
-    expect(starEv100(15, 1, 100_000, 100_000, 100_000)).toBe(1);
+  it("maps star exposure through an altitude-independent two-point curve masked by sky luminance", () => {
+    const darkSky = 2e-4;
+    // Default curve: (4, 0) -> (16, 4), continuing 1:1 outside the span.
+    expect(starExposureCurveEv100(4, DEFAULT_STAR_EXPOSURE_CURVE)).toBe(0);
+    expect(starExposureCurveEv100(16, DEFAULT_STAR_EXPOSURE_CURVE)).toBe(4);
+    expect(starExposureCurveEv100(10, DEFAULT_STAR_EXPOSURE_CURVE)).toBeCloseTo(2, 9);
+    expect(starExposureCurveEv100(1, DEFAULT_STAR_EXPOSURE_CURVE)).toBe(-3);
+    expect(starExposureCurveEv100(18, DEFAULT_STAR_EXPOSURE_CURVE)).toBe(6);
+    // Placing both points on starEv = sceneEv reproduces the exact 1:1 physically faithful line everywhere.
+    const identity = { sceneEv: { min: 4, max: 12 }, starEv: { min: 4, max: 12 } };
+    for (const ev of [-2, 1, 4, 8, 12, 16]) expect(starExposureCurveEv100(ev, identity)).toBeCloseTo(ev, 9);
+    // Against a dark sky (space or night), optimized mode follows the curve and brightens as scene EV drops.
+    const day = starEv100(15, darkSky, "optimized");
+    const twilight = starEv100(8, darkSky, "optimized");
+    const night = starEv100(1, darkSky, "optimized");
+    expect(day).toBeCloseTo(11 / 3, 9);
+    expect(day).toBeGreaterThan(twilight);
+    expect(twilight).toBeGreaterThan(night);
+    expect(night).toBe(-3);
+    // A bright daytime blue sky naturally masks boosted stars without any altitude parameter.
+    expect(ev100ForSkyLuminance(5000)).toBeGreaterThan(15);
+    expect(starEv100(15, 5000, "optimized")).toBe(15);
+    expect(starEv100(15, 200, "optimized")).toBeCloseTo(ev100ForSkyLuminance(200), 9);
+    // Physically faithful mode always keeps the scene's exposure regardless of sky darkness or curve.
+    expect(starEv100(15, darkSky, "physical")).toBe(15);
+    expect(starEv100(1, darkSky, "physical")).toBe(1);
+    // Custom curves can boost night stars or dim stars below physical.
+    expect(starEv100(1, darkSky, "optimized", { sceneEv: { min: 1, max: 16 }, starEv: { min: -1, max: 2 } })).toBe(-1);
+    expect(starEv100(1, darkSky, "optimized", { sceneEv: { min: 1, max: 16 }, starEv: { min: 3, max: 16 } })).toBe(3);
+  });
+
+  it("maps street/night-lights exposure along a two-point curve and falls back to 1:1 in physical mode", () => {
+    // Default curve: (1, -2) -> (16, 0), continuing 1:1 outside the span.
+    expect(nightLightsExposureCurveEv100(1, DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE)).toBe(-2);
+    expect(nightLightsExposureCurveEv100(16, DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE)).toBe(0);
+    expect(nightLightsExposureCurveEv100(8.5, DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE)).toBeCloseTo(-1, 9);
+    expect(nightLightsExposureCurveEv100(-1, DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE)).toBe(-4);
+    expect(nightLightsExposureCurveEv100(18, DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE)).toBe(2);
+    // Placing both points on lightEv = sceneEv reproduces exact 1:1 everywhere.
+    const identity = { sceneEv: { min: 1, max: 16 }, lightEv: { min: 1, max: 16 } };
+    for (const ev of [-2, 1, 8, 16, 18]) expect(nightLightsExposureCurveEv100(ev, identity)).toBeCloseTo(ev, 9);
+    // Optimized mode boosts bright-scene night-side city lights while brightening smoothly into night.
+    const day = nightLightsEv100(15, "optimized");
+    const dusk = nightLightsEv100(8, "optimized");
+    const night = nightLightsEv100(1, "optimized");
+    expect(day).toBeGreaterThan(dusk);
+    expect(dusk).toBeGreaterThan(night);
+    expect(night).toBe(-2);
+    // Physical mode always matches scene EV 1:1.
+    expect(nightLightsEv100(15, "physical")).toBe(15);
+    expect(nightLightsEv100(1, "physical")).toBe(1);
   });
 
   it("moves a change made with height in a straight line between two heights, or steps at one", () => {
@@ -192,7 +225,7 @@ describe("sky illumination", () => {
     expect(luminance(high.groundIlluminance) / luminance(low.groundIlluminance)).toBeCloseTo(1, 2);
   });
 
-  it("meters the ground below from high above, where the viewpoint is still in sunlight over the night", () => {
+  it("meters the visible globe from high above, including daylight beyond a dark subpoint", () => {
     // 400 km up with the Sun 13° below the horizon of the ground beneath: the horizon dips 20° there, so the
     // viewpoint is in full sunlight while the ground below is in nautical twilight, its lamps long since on.
     const orbit = illuminationAt(-13, 400_000);
@@ -200,20 +233,72 @@ describe("sky illumination", () => {
     expect(luminance(orbit.groundIlluminance)).toBeLessThan(0.1);
     const viewpoint = meterEv100(orbit, 0), ground = meterEv100(orbit, 1), half = meterEv100(orbit, 0.5);
     expect(viewpoint).toEqual({ meteredEv100: ev100ForIlluminance(orbit.meteredLux), zenithEv100: ev100ForIlluminance(orbit.zenithMeteredLux) });
-    expect(ground).toEqual({ meteredEv100: ev100ForIlluminance(luminance(orbit.groundIlluminance)), zenithEv100: ev100ForIlluminance(orbit.zenithGroundLux) });
+    expect(orbit.visibleGroundMeteredLux).toBeGreaterThan(100 * luminance(orbit.groundIlluminance));
+    expect(ground).toEqual({
+      meteredEv100: ev100ForIlluminance(orbit.visibleGroundMeteredLux!),
+      zenithEv100: ev100ForIlluminance(orbit.zenithVisibleGroundMeteredLux!),
+    });
     expect(half.meteredEv100).toBeCloseTo((viewpoint.meteredEv100 + ground.meteredEv100) / 2, 12);
     expect(half.zenithEv100).toBeCloseTo((viewpoint.zenithEv100 + ground.zenithEv100) / 2, 12);
-    // An exposure for the viewpoint's sunlight is twenty stops too dark for the ground below; the ground's own,
-    // adapted as by default, is below the default range's dark end, EV 1, as on the ground at night.
-    expect(viewpoint.meteredEv100 - ground.meteredEv100).toBeGreaterThan(20);
+    expect(viewpoint.meteredEv100 - ground.meteredEv100).toBeGreaterThan(5);
     expect(adaptEv100(viewpoint.meteredEv100, viewpoint.zenithEv100, 0.75)).toBeGreaterThan(15);
-    expect(adaptEv100(ground.meteredEv100, ground.zenithEv100, 0.75)).toBeLessThan(1);
-    // The Sun overhead the ground gives a clear day's light there, within a stop of the Sun's above the air.
+    expect(adaptEv100(ground.meteredEv100, ground.zenithEv100, 0.75)).toBeGreaterThan(1);
+    // A globe with no daylight in view still exposes for night.
+    const night = meterEv100(illuminationAt(-45, 400_000), 1);
+    expect(adaptEv100(night.meteredEv100, night.zenithEv100, 0.75)).toBeLessThan(1);
     expect(orbit.zenithGroundLux).toBeGreaterThan(100_000);
-    expect(Math.abs(ground.zenithEv100 - viewpoint.zenithEv100)).toBeLessThan(1);
     // A share out of range is held to it.
     expect(meterEv100(orbit, -1)).toEqual(viewpoint);
     expect(meterEv100(orbit, 2)).toEqual(ground);
+  });
+
+  it("limits exposure change around an orbital terminator without changing the physical ground light", () => {
+    const altitude = 8_000_000;
+    const dusk = illuminationAt(-4, altitude);
+    const dawn = illuminationAt(4, altitude);
+    const pointStops = Math.log2(luminance(dawn.groundIlluminance) / luminance(dusk.groundIlluminance));
+    const diskStops = meterEv100(dawn, 1).meteredEv100 - meterEv100(dusk, 1).meteredEv100;
+    expect(pointStops).toBeGreaterThan(4);
+    expect(diskStops).toBeGreaterThan(0);
+    expect(diskStops).toBeLessThan(1);
+  });
+
+  it("preserves orbital limb detail when most of the visible disk has darkened", () => {
+    // Full Earth at the nightward end of the fixed-UTC reproduction.
+    const utcMs = Date.UTC(2026, 3, 20, 22, 31, 52);
+    const observer = observerFromGeodetic([16_890_780, -5_529_898, 16_456_452], {
+      latRad: 42.84786 * DEG_TO_RAD, lonRad: -18.16918 * DEG_TO_RAD, altMeters: 17_853_580,
+    });
+    const orbit = computeSkyIllumination(atmosphere, solarEphemeris(utcMs), observer, NIGHT);
+    const meter = meterEv100(orbit, 1);
+    const unprotected = adaptEv100(meter.meteredEv100, meter.zenithEv100, 0.75);
+    const applied = adaptMeteredSkyEv100(orbit, meter, 0.75, 1);
+    const dome = createSkyDomeGeometry({ zenithSamples: 32, azimuthSamples: 32, integrationSteps: 16 });
+    fillSkyDome(dome, atmosphere, orbit);
+    // Ground-backed and atmospheric dome colors share the exposure. Exclude
+    // the separately drawn Sun and Moon, which can saturate intentionally.
+    const peak = Math.max(...dome.luminances.subarray(0, dome.rows * dome.columns * 3));
+    expect(unprotected).toBeCloseTo(12.03, 1);
+    expect(applied).toBeCloseTo(13.86, 1);
+    expect(peak / whiteLuminanceForEv100(unprotected)).toBeGreaterThan(1);
+    expect(peak / whiteLuminanceForEv100(applied)).toBeLessThan(0.9);
+
+    for (const [elevation, altitude] of [[2, 10_000], [2, ATMOSPHERE.thicknessMeters], [-60, 400_000]]) {
+      const state = illuminationAt(elevation, altitude);
+      const reading = meterEv100(state, 1);
+      expect(adaptMeteredSkyEv100(state, reading, 0.75, 1)).toBe(adaptEv100(reading.meteredEv100, reading.zenithEv100, 0.75));
+    }
+  });
+
+  it("widens the meter continuously above the atmosphere and leaves low readings untouched", () => {
+    const boundary = ATMOSPHERE.thicknessMeters;
+    expect(illuminationAt(2, boundary).visibleGroundMeteredLux).toBeUndefined();
+    for (const height of [boundary, 2 * boundary]) {
+      const before = meterEv100(illuminationAt(2, height - 1), 1);
+      const after = meterEv100(illuminationAt(2, height + 1), 1);
+      expect(Math.abs(after.meteredEv100 - before.meteredEv100)).toBeLessThan(0.001);
+      expect(Math.abs(after.zenithEv100 - before.zenithEv100)).toBeLessThan(0.001);
+    }
   });
 
   it("does not depend on which way the Earth's axes point: the same Sun over any meridian", () => {
@@ -256,9 +341,13 @@ describe("sky dome", () => {
     expect(dome.columns).toBe(32);
     expect(dome.rows).toBe(24 + 1 + 9);
     // The Moon's disc: a centre and six rings of 24, a fan and five bands of triangles.
-    expect(dome.moonDiscStart).toBe(dome.rows * dome.columns + 21);
-    expect(dome.vertexCount).toBe(dome.rows * dome.columns + 21 + 1 + 6 * 24);
-    expect(dome.indices.length).toBe((dome.rows - 1) * dome.columns * 6 + 20 * 3 + 24 * (1 + 2 * 5) * 3);
+    const sunStart = dome.rows * dome.columns;
+    const sunIndicesStart = (dome.rows - 1) * dome.columns * 6;
+    expect(dome.moonDiscStart).toBe(sunStart + 20);
+    expect(dome.vertexCount).toBe(sunStart + 20 + 1 + 6 * 24);
+    expect(dome.indices.length).toBe(sunIndicesStart + 18 * 3 + 24 * (1 + 2 * 5) * 3);
+    const sunTriangles = Array.from({ length: 18 }, (_, i) => [sunStart, sunStart + i + 1, sunStart + i + 2]).flat();
+    expect([...dome.indices.subarray(sunIndicesStart, sunIndicesStart + sunTriangles.length)]).toEqual(sunTriangles);
     expect(Math.max(...dome.indices)).toBe(dome.vertexCount - 1);
     expect(createSkyDomeGeometry({ zenithSamples: 1, azimuthSamples: 1, integrationSteps: 0 }).layout).toEqual({ zenithSamples: 4, azimuthSamples: 4, integrationSteps: 2 });
   });
@@ -300,18 +389,19 @@ describe("sky dome", () => {
     const dome = createSkyDomeGeometry(layout);
     const state = illuminationAt(35);
     fillSkyDome(dome, atmosphere, state);
-    const centre = dome.rows * dome.columns;
-    const direction = dome.directions.subarray(centre * 3, centre * 3 + 3);
-    expect(Math.asin(direction[1]) / DEG_TO_RAD).toBeCloseTo(state.sunElevationDeg, 4);
-    expect(direction[2]).toBe(0);
-    for (let rim = 1; rim <= 20; rim++) {
-      const edge = dome.directions.subarray((centre + rim) * 3, (centre + rim) * 3 + 3);
+    const start = dome.rows * dome.columns * 3;
+    const elevation = state.sunElevationDeg * DEG_TO_RAD;
+    const direction = [Math.cos(elevation), Math.sin(elevation), 0];
+    const disc: Rgb = [dome.luminances[start], dome.luminances[start + 1], dome.luminances[start + 2]];
+    for (let rim = 0; rim < 20; rim++) {
+      const at = start + rim * 3;
+      const edge = dome.directions.subarray(at, at + 3);
       const cosine = direction[0] * edge[0] + direction[1] * edge[1] + direction[2] * edge[2];
       expect(Math.acos(Math.min(1, cosine))).toBeCloseTo(ATMOSPHERE.sunAngularRadius, 4);
+      expect([...dome.luminances.subarray(at, at + 3)]).toEqual(disc);
     }
     // About 1.5 billion cd/m² through a clear sky: its illuminance over the solid angle it fills.
     const solidAngle = Math.PI * ATMOSPHERE.sunAngularRadius ** 2;
-    const disc: Rgb = [dome.luminances[centre * 3], dome.luminances[centre * 3 + 1], dome.luminances[centre * 3 + 2]];
     expect(luminance(disc)).toBeGreaterThan(luminance(state.sunIlluminance) / solidAngle);
     expect(luminance(disc)).toBeGreaterThan(1e9);
     expect(luminance(disc)).toBeLessThan(2e9);
@@ -342,10 +432,23 @@ describe("sky dome, a row at a time", () => {
     const utcMs = Date.parse(iso), sun = solarEphemeris(utcMs);
     return computeSkyIllumination(through, sun, observer, { nightLuminance: 2e-4, lunar: lunarEphemeris(utcMs, sun) });
   };
-  const digest = (dome: ReturnType<typeof createSkyDomeGeometry>, state: ReturnType<typeof illuminationOn>) => createHash("sha256")
-    .update(new Uint8Array(dome.directions.buffer)).update(new Uint8Array(dome.luminances.buffer))
-    .update(new Uint8Array(new Float64Array([...state.skyIlluminance, ...state.sunIlluminance, ...(state.moon?.skyIlluminance ?? [])]).buffer))
-    .digest("hex");
+  const digest = (dome: ReturnType<typeof createSkyDomeGeometry>, state: ReturnType<typeof illuminationOn>) => {
+    // Restore the removed Sun centre for comparison with the archived byte layout.
+    const disc = dome.rows * dome.columns * 3;
+    const archivedBytes = (values: Float32Array, centre: ArrayLike<number>): Uint8Array => {
+      const archived = new Float32Array(values.length + 3);
+      archived.set(values.subarray(0, disc));
+      archived.set(centre, disc);
+      archived.set(values.subarray(disc), disc + 3);
+      return new Uint8Array(archived.buffer);
+    };
+    const up = Math.sin(state.sunElevationDeg * DEG_TO_RAD);
+    return createHash("sha256")
+      .update(archivedBytes(dome.directions, [Math.sqrt(Math.max(0, 1 - up * up)), up, 0]))
+      .update(archivedBytes(dome.luminances, dome.luminances.subarray(disc, disc + 3)))
+      .update(new Uint8Array(new Float64Array([...state.skyIlluminance, ...state.sunIlluminance, ...(state.moon?.skyIlluminance ?? [])]).buffer))
+      .digest("hex");
+  };
   // What the code gave when it marched every vertex's ray on its own.
   const PINNED: [string, string, number, number][] = [
     ["2026-10-25T18:00:00Z", "af25badecc5a6e01d35d588fc26cf5ecbddabc6222e3d9cedbbf149396e816ed", 580, 0],

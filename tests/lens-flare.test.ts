@@ -1,7 +1,7 @@
 import { FreeCamera, NullEngine, Scene, Vector3 } from "@babylonjs/core";
 import { describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
-import { lensFlareEnergy, lensFlareStops, sunDiscSamples, sunHorizonWeight, visibleSunFraction } from "../src/babylon/lensFlareModel.js";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { ghostApertureIntensity, ghostOffAxisResponse, lensFlareDisplayEnergy, lensFlareEnergy, lensFlareStops, sunDiscSamples, sunHorizonWeight, visibleSunFraction } from "../src/babylon/lensFlareModel.js";
 import { createSkyRuntime } from "../src/babylon/createSkyRuntime.js";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { whiteLuminanceForEv100 } from "../src/skyState.js";
@@ -26,6 +26,32 @@ describe("the nominal Sun lens", () => {
     expect(energy[0]).toBeLessThan(lensFlareEnergy([133334, 133334, 133334], white)[0]);
   });
 
+  it("bounds extreme display gain smoothly while preserving the source color", () => {
+    const sun: [number, number, number] = [133334, 75000, 31000];
+    const daylight = lensFlareDisplayEnergy(sun, whiteLuminanceForEv100(12));
+    const twilight = lensFlareDisplayEnergy(sun, whiteLuminanceForEv100(8));
+    const night = lensFlareDisplayEnergy(sun, whiteLuminanceForEv100(1));
+    expect(daylight[0]).toBeGreaterThan(lensFlareEnergy(sun, whiteLuminanceForEv100(12))[0] * 0.85);
+    expect(daylight[0]).toBeLessThan(twilight[0]);
+    expect(twilight[0]).toBeLessThan(night[0]);
+    expect(night[0]).toBeLessThan(48);
+    expect(night[0] / night[1]).toBeCloseTo(sun[0] / sun[1], 12);
+    expect(night[1] / night[2]).toBeCloseTo(sun[1] / sun[2], 12);
+  });
+
+  it("shapes ghosts with the pupil and reduces their area and power off-axis", () => {
+    const r = 0.97, rimAngle = Math.PI / 6;
+    expect(ghostApertureIntensity(r, 0)).toBe(0);
+    expect(ghostApertureIntensity(r * Math.cos(rimAngle), r * Math.sin(rimAngle))).toBeGreaterThan(0);
+    const onAxis = ghostOffAxisResponse(0, 0);
+    expect(onAxis.xx * onAxis.yy * onAxis.energyPerArea).toBe(1);
+    const offAxis = ghostOffAxisResponse(0.5, 0.5);
+    const determinant = offAxis.xx * offAxis.yy - offAxis.xy ** 2;
+    expect(offAxis.xx - offAxis.xy).toBeCloseTo(1, 12);
+    expect(determinant).toBeLessThan(1);
+    expect(determinant * offAxis.energyPerArea).toBeLessThan(1);
+  });
+
   it("counts partial depth occlusion, the viewport and the Earth against the whole disc", () => {
     const mask = new Uint8Array(32 * 32 * 4), depth = new Uint8Array(mask.length).fill(255);
     for (const { index } of sunDiscSamples()) mask[index * 4] = 255;
@@ -48,7 +74,16 @@ describe("the nominal Sun lens", () => {
     expect(weighted / sunHorizonWeight(0, 0) * 0.5).toBe(500);
   });
 
-  it("adds no scene resources or compile work at the default Off setting", () => {
+  it("defaults to Flare and respects an explicit URL override", () => {
+    const settings = createSettingsRegistry({ storage: null }); settings.register(SKY_PARAMETERS);
+    expect(settings.get("sky.exposure.lensFlare")).toBe("flare");
+    const overridden = createSettingsRegistry({ storage: null,
+      searchParams: new URLSearchParams("set.sky.exposure.lensFlare=off") });
+    overridden.register(SKY_PARAMETERS);
+    expect(overridden.get("sky.exposure.lensFlare")).toBe("off");
+  });
+
+  it("adds no scene resources or compile work when Off is selected", () => {
     const engine = new NullEngine(), scene = new Scene(engine);
     const camera = new FreeCamera("host", new Vector3(6378637, 0, 0), scene);
     scene.activeCamera = camera;
@@ -56,7 +91,7 @@ describe("the nominal Sun lens", () => {
     const settings = createSettingsRegistry({ storage: null }); settings.register(SKY_PARAMETERS);
     settings.setMany({ "sky.model": "dome", "sky.dome.zenithSamples": 8, "sky.dome.azimuthSamples": 8,
       "sky.dome.integrationSteps": 4, "sky.time.mode": "fixed", "sky.moon.mode": "off", "sky.stars.mode": "off",
-      "sky.nightLights.mode": "off", "sky.groundLight.mode": "uniform" });
+      "sky.nightLights.mode": "off", "sky.groundLight.mode": "uniform", "sky.exposure.lensFlare": "off" });
     const request = vi.fn(), setTimer = vi.fn(() => 0);
     const sky = createSkyRuntime({
       scene, settings, getWorldMatrix: () => null, requestRender: request, now: () => 0, clock: () => 0,

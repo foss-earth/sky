@@ -2,7 +2,7 @@
 /** All immutable Sky runtime assertions, registered only by an installed public host composition. UNRUN. */
 import { FreeCamera, Matrix, NullEngine, Scene, StandardMaterial, Vector3, VertexBuffer, type DirectionalLight, type HemisphericLight, type Material, type Mesh } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry, type ParameterSpec, type SettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry, type ParameterSpec, type SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { SKY_PARAMETERS } from "@foss-earth/sky/settings";
 import { ev100ForIlluminance, luminance, whiteLuminanceForEv100, solarPosition, blackBodyTint, type StarCatalogue, type SkyEcefToGeodetic, type Rgb } from "@foss-earth/sky";
 import { createSkyRuntime, type SkyRuntime, type SkyTimers, type GroundLightProbe, type GroundLightProbeOptions,
@@ -39,6 +39,7 @@ const DUSK = { "sky.time.mode": "fixed", "sky.time.date": "2026-10-18", "sky.tim
  */
 const PLAIN = { "sky.moon.mode": "off", "sky.stars.mode": "off", "sky.exposure.adaptation": 1, "sky.groundLight.mode": "uniform", "sky.nightLights.mode": "off" } as const;
 /** The Moon's disc's vertices, after the Sun's 21. */
+const SUN_DISC_VERTICES = 20;
 const MOON_DISC_VERTICES = 1 + 6 * 24;
 
 interface HarnessOptions {
@@ -217,7 +218,7 @@ describe("sky runtime", () => {
     expect(h.scene.textures).toHaveLength(0);
 
     const rows = 16 + 1 + 9;
-    const vertices = rows * 24 + 21 + MOON_DISC_VERTICES;
+    const vertices = rows * 24 + SUN_DISC_VERTICES + MOON_DISC_VERTICES;
     expect(dome.getTotalVertices()).toBe(vertices);
     expect(sky.cost.domeVertices).toBe(vertices);
     expect(sky.cost.domeSamples).toBe(rows * 13 + 1);
@@ -234,7 +235,7 @@ describe("sky runtime", () => {
     expect(colors[1] ** 2.2 * sky.whiteLuminance).toBeGreaterThan(500);
     expect(colors[1] ** 2.2 * sky.whiteLuminance).toBeLessThan(5_000);
     // The Sun's disc follows the sky's grid: tens of thousands of times white.
-    expect(colors[(rows * 24 + 20) * 4 + 1] ** 2.2).toBeGreaterThan(10_000);
+    expect(colors[(rows * 24 + SUN_DISC_VERTICES - 1) * 4 + 1] ** 2.2).toBeGreaterThan(10_000);
     // With the Moon off its disc is folded to a point straight down, and dark.
     expect(positions[(vertices - 1) * 3 + 1]).toBeCloseTo(-1e10, -4);
     expect(colors[(vertices - 1) * 4 + 1]).toBe(0);
@@ -367,8 +368,9 @@ describe("sky runtime", () => {
     for (const h of [direct, moved]) {
       const dome = h.dome();
       const positions = dome.getVerticesData(VertexBuffer.PositionKind)!;
-      const centre = (dome.getTotalVertices() - MOON_DISC_VERTICES - 21) * 3;
-      const local = new Vector3(positions[centre], positions[centre + 1], positions[centre + 2]).normalize();
+      const rim = (dome.getTotalVertices() - MOON_DISC_VERTICES - SUN_DISC_VERTICES) * 3;
+      const opposite = rim + (SUN_DISC_VERTICES / 2) * 3;
+      const local = Vector3.FromArray(positions, rim).addInPlace(Vector3.FromArray(positions, opposite)).normalize();
       const toSun = Vector3.TransformNormal(local, dome.computeWorldMatrix(true)).normalize();
       expect(Vector3.Dot(toSun, h.sun().direction.scale(-1))).toBeCloseTo(1, 5);
     }
@@ -688,19 +690,14 @@ describe("sky runtime", () => {
     };
     const loadStars = vi.fn(() => Promise.resolve(catalogue));
     const h = harness({ ...AFTERNOON, "sky.model": "dome", "sky.dome.zenithSamples": 12, "sky.dome.azimuthSamples": 8, "sky.stars.mode": "catalogue" }, null, { loadStars });
-    // Near the ground the daytime sky hides them: the scene's exposure, and no catalogue.
+    // Near the ground the daytime sky hides them by its own luminance, and no catalogue is loaded.
     h.place(MINNEAPOLIS.latDeg, MINNEAPOLIS.lonDeg, 300);
     h.sky.update();
-    const scene = h.sky.getEnvironment()!.ev100;
-    expect(scene).toBeGreaterThan(15);
-    expect(h.sky.getEnvironment()!.starEv100).toBeCloseTo(scene - (0.3 / 80) * (scene - 1), 3);
+    const low = h.sky.getEnvironment()!;
+    expect(low.ev100).toBeGreaterThan(15);
+    expect(low.starEv100).toBeGreaterThan(12);
     expect(loadStars).not.toHaveBeenCalled();
-    // At 40 km, half of the way up the default 0 to 80 km, half of the way in stops to the range's floor of EV 1.
-    h.place(MINNEAPOLIS.latDeg, MINNEAPOLIS.lonDeg, 40_000);
-    h.sky.update();
-    const half = h.sky.getEnvironment()!;
-    expect(half.starEv100).toBeCloseTo(half.ev100 - 0.5 * (half.ev100 - 1), 3);
-    // From 400 km the sky is black beside a sunlit planet: the stars as on the darkest night, the planet as it was.
+    // From 400 km the sky is dark beside a sunlit planet: the two-point star curve lifts stars while keeping the planet's exposure.
     h.place(MINNEAPOLIS.latDeg, MINNEAPOLIS.lonDeg, 400_000);
     h.sky.update();
     expect(loadStars).toHaveBeenCalledOnce();
@@ -708,21 +705,22 @@ describe("sky runtime", () => {
     await Promise.resolve();
     h.sky.update();
     const space = h.sky.getEnvironment()!;
-    expect(space.starEv100).toBe(1);
+    expect(space.starEv100).toBeGreaterThan(1);
+    expect(space.starEv100).toBeLessThan(space.ev100);
     expect(space.ev100).toBeGreaterThan(15);
     expect(space.stars).toMatchObject({ stars: 1, visible: true });
     expect(space.whiteLuminance).toBeCloseTo(1.2 * 2 ** space.ev100, 6);
     const stars = h.scene.getMeshByName("sky-stars") as Mesh;
     expect(stars.isEnabled()).toBe(true);
-    // The heights are the user's: with the stars' rise put off to a step at 200 km, none show from 150 km by day.
+    // Switching to physically faithful mode or flattening the bright curve point to 1:1 hides daylight orbital stars.
     h.place(MINNEAPOLIS.latDeg, MINNEAPOLIS.lonDeg, 150_000);
     h.sky.update();
-    expect(h.sky.getEnvironment()!.starEv100).toBe(1);
-    h.settings.set("sky.stars.daylightAltitude", { min: 200, max: 200 });
+    expect(h.sky.getEnvironment()!.starEv100).toBeLessThan(5);
+    h.settings.set("sky.stars.exposure", "physical");
     h.sky.update();
     expect(h.sky.getEnvironment()!.starEv100).toBe(h.sky.getEnvironment()!.ev100);
     expect(stars.isEnabled()).toBe(false);
-    h.settings.set("sky.stars.daylightAltitude", { min: 0, max: 80 });
+    h.settings.set("sky.stars.exposure", "optimized");
     h.sky.update();
     expect(stars.isEnabled()).toBe(true);
     // A fixed exposure holds the stars as it holds all else.

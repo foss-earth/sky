@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { bindSkyReadingsAndNotes } from "../src/babylon/readings.js";
 import type { SkyNightLights } from "../src/babylon/createSkyRuntime.js";
@@ -41,7 +41,16 @@ describe("supplied Sky readings and notes", () => {
     settings.setMany({ "sky.model": "dome", "sky.surface.lighting": "photograph", "sky.exposure.mode": "fixed" });
     expect(settings.inspect("sky.nightLights.mode").note).toContain("imagery is shown as photographed");
     expect(settings.inspect("sky.stars.mode").note).toBeNull();
-    expect(settings.inspect("sky.stars.daylightAltitude").note).toContain("fixed exposure");
+    expect(settings.inspect("sky.stars.exposure").note).toContain("fixed exposure");
+    expect(settings.inspect("sky.stars.curveSceneEv").note).toContain("fixed exposure");
+    expect(settings.inspect("sky.stars.curveStarEv").note).toContain("fixed exposure");
+    settings.setMany({ "sky.exposure.mode": "metered", "sky.stars.exposure": "physical" });
+    expect(settings.inspect("sky.stars.exposure").note).toBeNull();
+    expect(settings.inspect("sky.stars.curveSceneEv").note).toContain("physically faithful");
+    expect(settings.inspect("sky.stars.curveStarEv").note).toContain("physically faithful");
+    settings.set("sky.stars.exposure", "optimized");
+    expect(settings.inspect("sky.stars.curveSceneEv").note).toBeNull();
+    expect(settings.inspect("sky.stars.curveStarEv").note).toBeNull();
     expect(settings.inspect("renderer.exposureEV").note).toContain("4× brighter");
     settings.set("renderer.exposureEV", -1);
     expect(settings.inspect("renderer.exposureEV").note).toContain("2× darker");
@@ -74,8 +83,26 @@ describe("supplied Sky readings and notes", () => {
     night = { ...night, switchSunDeg: null };
     expect(settings.getReading("sky.nightLights.mode")).not.toContain("lamps are on where");
     expect(settings.getReading("sky.nightLights.memory")).toBe("1 MiB kept");
+    night = { ...night, exposureHidden: true };
+    expect(settings.getReading("sky.nightLights.mode")).toContain("Not bright enough to show at this exposure");
+    expect(settings.getReading("sky.nightLights.windowTiles")).toContain("not bright enough to show at this exposure");
     night = null;
     expect(settings.getReading("sky.nightLights.mode")).toBeNull();
+    detach();
+  });
+
+  it("reports night lights exposure boost relative to scene exposure", () => {
+    const settings = registry();
+    let env: { ev100: number; nightLightsEv100: number; nightLights: SkyNightLights | null } | null = {
+      ev100: 14.5,
+      nightLightsEv100: 2.2,
+      nightLights: { mode: "light", state: {} as SkyNightLights["state"], switchSunDeg: -5, below: null },
+    };
+    const detach = bindSkyReadingsAndNotes({ settings, sky: { getEnvironment: () => env as never, getNightLights: () => env?.nightLights ?? null } });
+    expect(settings.getReading("sky.nightLights.exposure")).toContain("EV 2.2");
+    expect(settings.getReading("sky.nightLights.exposure")).toContain("12.3 stops brighter");
+    env = { ...env, nightLightsEv100: 14.5 };
+    expect(settings.getReading("sky.nightLights.exposure")).toContain("follow the scene's exposure, EV 14.5");
     detach();
   });
 

@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { luminance, whiteLuminanceForEv100 } from "../skyState.js";
 import type { SkyEnvironment, SkyNightLights, SkyRuntime } from "./createSkyRuntime.js";
 
@@ -48,17 +48,29 @@ export function skyReadings(environment: () => SkyEnvironment | null, on: () => 
       const stars = sky.stars;
       if (sky.starCatalogue === "not needed") return "No star could show at this exposure: the catalogue is not loaded.";
       if (!stars) return sky.starCatalogue === "loading" ? "Loading the catalogue." : null;
-      return `${stars.stars.toLocaleString("en-US")} stars, computed in ${stars.updateMs.toFixed(1)} ms; ${stars.visible ? "drawn" : "none bright enough to show at this exposure, so not drawn"}`;
+      const tiers = sky.starCatalogueStatus;
+      const tierNote = tiers && tiers.totalTiers > 1
+        ? ` (${tiers.loadedTiers}/${tiers.totalTiers} tiers${tiers.loading ? ", loading more" : ""}${stars.gpuBytes !== undefined ? `, ${Math.round((tiers.hotBytes + stars.gpuBytes) / 1024)} KiB` : ""})`
+        : "";
+      return `${stars.stars.toLocaleString("en-US")} stars${tierNote}, computed in ${stars.updateMs.toFixed(1)} ms; ${stars.visible ? "drawn" : "none bright enough to show at this exposure, so not drawn"}`;
     }],
-    ["sky.stars.daylightAltitude", () => {
+    ["sky.stars.exposure", () => {
       const sky = environment();
       if (!sky || sky.model !== "dome" || sky.starCatalogue === null) return null;
-      const km = sky.illumination.observer.altitudeMeters / 1000;
-      const height = `${km >= 100 ? Math.round(km).toLocaleString("en-US") : Number(km.toPrecision(2))} km`;
       const stops = sky.ev100 - sky.starEv100;
-      return stops < 0.05
-        ? `At ${height} the stars keep the scene's exposure, EV ${sky.ev100.toFixed(1)}`
-        : `At ${height} the stars are shown at EV ${sky.starEv100.toFixed(1)}, ${stops.toFixed(1)} stops brighter than the scene's EV ${sky.ev100.toFixed(1)}: white for them is ${formatLight(whiteLuminanceForEv100(sky.starEv100), "cd/m²")}`;
+      if (Math.abs(stops) < 0.05) return `Stars follow the scene's exposure, EV ${sky.ev100.toFixed(1)}`;
+      return stops > 0
+        ? `Stars shown at EV ${sky.starEv100.toFixed(1)}, ${stops.toFixed(1)} stops brighter than the scene's EV ${sky.ev100.toFixed(1)} (white ${formatLight(whiteLuminanceForEv100(sky.starEv100), "cd/m²")})`
+        : `Stars shown at EV ${sky.starEv100.toFixed(1)}, ${(-stops).toFixed(1)} stops dimmer than the scene's EV ${sky.ev100.toFixed(1)}`;
+    }],
+    ["sky.nightLights.exposure", () => {
+      const sky = environment();
+      if (!sky || !sky.nightLights) return null;
+      const stops = sky.ev100 - sky.nightLightsEv100;
+      if (Math.abs(stops) < 0.05) return `Night lights follow the scene's exposure, EV ${sky.ev100.toFixed(1)}`;
+      return stops > 0
+        ? `Night lights shown at EV ${sky.nightLightsEv100.toFixed(1)}, ${stops.toFixed(1)} stops brighter than the scene's EV ${sky.ev100.toFixed(1)} (white ${formatLight(whiteLuminanceForEv100(sky.nightLightsEv100), "cd/m²")})`
+        : `Night lights shown at EV ${sky.nightLightsEv100.toFixed(1)}, ${(-stops).toFixed(1)} stops dimmer than the scene's EV ${sky.ev100.toFixed(1)}`;
     }],
     ["sky.groundLight.mode", () => {
       const ground = environment()?.groundLight;
@@ -70,6 +82,13 @@ export function skyReadings(environment: () => SkyEnvironment | null, on: () => 
       const sky = environment();
       return sky ? `The atmosphere's tables took ${sky.cost.tablesMs.toFixed(0)} ms and hold ${Math.round(sky.cost.tableBytes / 1024)} KiB` : null;
     }],
+    ["sky.atmosphere.aerialPerspective", () => {
+      const ap = environment()?.aerialPerspective;
+      if (!ap) return null;
+      if (ap.status === "ready") return `Active (10-step fused + ${(ap.gpuBytes / 1024).toFixed(0)} KiB static 2D LUTs, built once in ${ap.buildMs.toFixed(1)} ms)`;
+      if (ap.status === "unsupported") return `Fallback off: ${ap.reason ?? "unsupported tier"}`;
+      return ap.mode === "off" ? "Off (0 KiB GPU, 0 ms)" : ap.reason ?? "Off";
+    }],
     ["sky.exposure.mode", () => {
       const sky = environment();
       if (!sky) return null;
@@ -77,20 +96,42 @@ export function skyReadings(environment: () => SkyEnvironment | null, on: () => 
       const held = sky.exposureHeld === "dark" ? `, below the range, so the scene is left dark`
         : sky.exposureHeld === "bright" ? `, above the range, so the scene is left bright` : "";
       const share = sky.meterGroundShare;
-      const metered = share >= 1 ? `${formatLight(lux(sky.illumination.groundIlluminance), "lx")} on the ground below`
-        : share > 0 ? "the light at the viewpoint and on the ground below" : `${formatLight(sky.illumination.meteredLux, "lx")} at the viewpoint`;
+      const terrestrial = sky.meterPolicy === "terrestrial";
+      const lowLux = terrestrial ? sky.illumination.terrestrialMeteredLux : sky.illumination.meteredLux;
+      const lowLabel = terrestrial ? `at ${Math.round(sky.terrestrialReferenceHeightMeters)} m ellipsoid` : "at the viewpoint";
+      const disk = sky.illumination.visibleGroundMeteredLux;
+      const ground = disk === undefined ? "on the ground below" : "averaged across the visible globe";
+      const metered = share >= 1 ? `${formatLight(disk ?? lux(sky.illumination.groundIlluminance), "lx")} ${ground}`
+        : share > 0 ? `the light ${lowLabel} and ${ground} (${Math.round(share * 100)}% ground blend)`
+          : `${formatLight(lowLux, "lx")} ${lowLabel}`;
       return `EV ${sky.ev100.toFixed(1)} at ISO 100: white is ${formatLight(sky.whiteLuminance, "cd/m²")}, for ${metered}${adapted || (held ? `; the meter reads EV ${sky.meteredEv100.toFixed(1)}` : "")}${held}`;
+    }],
+    ["sky.exposure.meterPolicy", () => {
+      const sky = environment();
+      if (!sky) return null;
+      const share = Math.round(sky.meterGroundShare * 100);
+      const source = sky.meterPolicy === "terrestrial"
+        ? `surface reference (${Math.round(sky.terrestrialReferenceHeightMeters)} m ellipsoid, ${formatLight(sky.illumination.terrestrialMeteredLux, "lx")})`
+        : `viewpoint (${Math.round(sky.illumination.observer.altitudeMeters).toLocaleString("en-US")} m, ${formatLight(sky.illumination.meteredLux, "lx")})`;
+      const blend = share >= 100 ? ", orbital ground meter (100%)"
+        : share > 0 ? `, ${share}% blended toward orbital ground meter` : "";
+      return `Metering from ${source}${blend}; applied EV ${sky.ev100.toFixed(2)}`;
     }],
     ["sky.exposure.groundMeterAltitude", () => {
       const sky = environment();
       if (!sky) return null;
       const km = sky.illumination.observer.altitudeMeters / 1000;
       const height = `${km >= 100 ? Math.round(km).toLocaleString("en-US") : Number(km.toPrecision(2))} km`;
-      const here = formatLight(sky.illumination.meteredLux, "lx"), ground = formatLight(lux(sky.illumination.groundIlluminance), "lx");
+      const terrestrial = sky.meterPolicy === "terrestrial";
+      const here = formatLight(terrestrial ? sky.illumination.terrestrialMeteredLux : sky.illumination.meteredLux, "lx");
+      const hereLabel = terrestrial ? `at the ${Math.round(sky.terrestrialReferenceHeightMeters)} m surface reference` : "at the viewpoint";
+      const disk = sky.illumination.visibleGroundMeteredLux;
+      const ground = formatLight(disk ?? lux(sky.illumination.groundIlluminance), "lx");
+      const subject = disk === undefined ? "the ground below" : "the visible globe";
       const share = sky.meterGroundShare;
-      return share >= 1 ? `At ${height} the meter reads the ground below, ${ground}, not the ${here} at the viewpoint`
-        : share > 0 ? `At ${height} the meter reads ${Math.round(share * 100)}% of the way, in stops, from the ${here} at the viewpoint to the ${ground} on the ground below`
-          : `At ${height} the meter reads the ${here} at the viewpoint`;
+      return share >= 1 ? `At ${height} the meter reads ${ground} across ${subject}`
+        : share > 0 ? `At ${height} the meter reads ${Math.round(share * 100)}% of the way, in stops, from the ${here} ${hereLabel} to ${ground} across ${subject}`
+          : `At ${height} the meter reads the ${here} ${hereLabel}`;
     }],
     ["sky.surface.lighting", () => {
       const factor = environment()?.surfaceFactor;
@@ -106,6 +147,7 @@ export function nightLightReadings(nightLights: () => SkyNightLights | null): Ar
     ["sky.nightLights.mode", () => {
       const night = nightLights();
       if (!night) return null;
+      if (night.exposureHidden) return "Not bright enough to show at this exposure: no tiles downloaded.";
       const { state, below } = night;
       const square = state.window ?? state.pending;
       const tiles = square
@@ -120,6 +162,7 @@ export function nightLightReadings(nightLights: () => SkyNightLights | null): Ar
     ["sky.nightLights.windowTiles", () => {
       const night = nightLights();
       if (!night) return null;
+      if (night.exposureHidden) return "nothing on the GPU: not bright enough to show at this exposure";
       const square = night.state.window ?? night.state.pending;
       const across = square ? `${square.tiles} × ${square.tiles} tiles of zoom ${square.zoom}; ` : "";
       const { gpuBytes, needed } = night.state;
@@ -134,27 +177,34 @@ export function nightLightReadings(nightLights: () => SkyNightLights | null): Ar
   ];
 }
 export function applySkyNotes(settings: SkyReadingSettings): void {
-    const off = settings.get("sky.model") === "off";
-    settings.setNote("sky.exposure.mode", off ? "No effect while the sky model is off: nothing in the scene has a luminance to expose for. Exposure compensation still applies." : null);
-    settings.setNote("sky.surface.lighting", off ? "No effect while the sky model is off: imagery is shown as photographed." : null);
-    const dome = settings.get("sky.model") === "dome";
-    settings.setNote("sky.stars.mode", dome ? null : "Drawn only with the sky model's Dome.");
-    settings.setNote("sky.moon.mode", off ? "No effect while the sky model is off." : dome ? null : "Its light only: its disc and the moonlit sky are drawn with the sky model's Dome.");
-    settings.setNote("sky.groundLight.mode", off ? "No effect while the sky model is off: the fill lights stand in for it." : null);
-    settings.setNote("sky.nightLights.mode", off ? "No effect while the sky model is off: imagery is shown as photographed."
-      : settings.get("sky.surface.lighting") === "photograph" ? "No effect while map imagery is shown as photographed." : null);
-    settings.setNote("sky.stars.daylightAltitude", settings.get("sky.exposure.mode") === "fixed" ? "No effect with a fixed exposure, which holds the stars as it holds all else." : null);
-    // A compensation saved before there was a sky still applies, on top of it.
-    const compensation = settings.get<number>("renderer.exposureEV");
-    settings.setNote("renderer.exposureEV", off || compensation === 0 ? null
-      : `On top of the sky's exposure: everything is shown ${Number((2 ** Math.abs(compensation)).toPrecision(3)).toLocaleString("en-US")}× ${compensation > 0 ? "brighter" : "darker"} than it sets.`);
-  }
+  const off = settings.get("sky.model") === "off";
+  settings.setNote("sky.exposure.mode", off ? "No effect while the sky model is off: nothing in the scene has a luminance to expose for. Exposure compensation still applies." : null);
+  settings.setNote("sky.surface.lighting", off ? "No effect while the sky model is off: imagery is shown as photographed." : null);
+  const dome = settings.get("sky.model") === "dome";
+  settings.setNote("sky.stars.mode", dome ? null : "Drawn only with the sky model's Dome.");
+  settings.setNote("sky.moon.mode", off ? "No effect while the sky model is off." : dome ? null : "Its light only: its disc and the moonlit sky are drawn with the sky model's Dome.");
+  settings.setNote("sky.groundLight.mode", off ? "No effect while the sky model is off: the fill lights stand in for it." : null);
+  settings.setNote("sky.nightLights.mode", off ? "No effect while the sky model is off: imagery is shown as photographed."
+    : settings.get("sky.surface.lighting") === "photograph" ? "No effect while map imagery is shown as photographed." : null);
+  const fixedExposure = settings.get("sky.exposure.mode") === "fixed";
+  const physicalStars = settings.get("sky.stars.exposure") === "physical";
+  const curveNote = fixedExposure ? "No effect with a fixed exposure, which holds the stars as it holds all else."
+    : physicalStars ? "No effect with physically faithful star exposure, which keeps the stars at the scene's exposure (1:1)." : null;
+  settings.setNote("sky.stars.exposure", fixedExposure ? "No effect with a fixed exposure, which holds the stars as it holds all else." : null);
+  settings.setNote("sky.stars.curveSceneEv", curveNote);
+  settings.setNote("sky.stars.curveStarEv", curveNote);
+  // A compensation saved before there was a sky still applies, on top of it.
+  const compensation = settings.get<number>("renderer.exposureEV");
+  settings.setNote("renderer.exposureEV", off || compensation === 0 ? null
+    : `On top of the sky's exposure: everything is shown ${Number((2 ** Math.abs(compensation)).toPrecision(3)).toLocaleString("en-US")}× ${compensation > 0 ? "brighter" : "darker"} than it sets.`);
+}
 
 const NOTE_IDS = [
-  "sky.exposure.mode", "sky.surface.lighting", "sky.stars.mode", "sky.moon.mode",
-  "sky.groundLight.mode", "sky.nightLights.mode", "sky.stars.daylightAltitude", "renderer.exposureEV",
+  "sky.exposure.mode", "sky.surface.lighting", "sky.stars.mode", "sky.stars.exposure",
+  "sky.stars.curveSceneEv", "sky.stars.curveStarEv", "sky.moon.mode",
+  "sky.groundLight.mode", "sky.nightLights.mode", "renderer.exposureEV",
 ] as const;
-const NOTE_WATCH_IDS = ["sky.model", "sky.exposure.mode", "renderer.exposureEV", "sky.surface.lighting"] as const;
+const NOTE_WATCH_IDS = ["sky.model", "sky.exposure.mode", "sky.stars.exposure", "renderer.exposureEV", "sky.surface.lighting"] as const;
 
 /**
  * Bind one host's supplied Sky to its registered settings. The host calls the

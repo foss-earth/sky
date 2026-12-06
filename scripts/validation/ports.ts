@@ -1,5 +1,5 @@
 import type * as Babylon from "@babylonjs/core";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { SkyEcefToGeodetic } from "@foss-earth/sky";
 import type { SkyRuntimeOptions } from "@foss-earth/sky/babylon";
 import type { TerrainLightingAdapter } from "@foss-earth/engine/babylon";

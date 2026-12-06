@@ -1,20 +1,25 @@
 import {
   Color3,
   Color4,
+  Constants,
   DirectionalLight,
   HemisphericLight,
+  MaterialPluginBase,
   Matrix,
   Mesh,
   Quaternion,
+  RawTexture,
+  ShaderLanguage,
   StandardMaterial,
+  Texture,
   Vector3,
   VertexBuffer,
   type AbstractMesh,
   type Scene,
 } from "@babylonjs/core";
-import type { SkyModel } from "../settings.js";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
-import { isNumberRange } from "@foss-earth/ui/settings";
+import type { NightLightsExposureMode, SkyModel, StarExposureMode } from "../settings.js";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import { isNumberRange } from "@g-ai/3d-ui/settings";
 import { ATMOSPHERE, createAtmosphere, createAtmosphereFromTables, type Atmosphere, type Rgb } from "../atmosphere.js";
 import type { SkyEvaluationRequest, SkyEvaluationResult } from "../skyEvaluation.js";
 import type { StarAtmosphereResult, StarEvaluationRequest } from "../starAtmosphere.js";
@@ -22,17 +27,18 @@ import type { SkyEvaluator, SkyEvaluatorStatus } from "../skyEvaluationWorker.js
 import { lunarEphemeris, type LunarEphemeris } from "../lunarPosition.js";
 import { solarEphemeris, sunDirectionFrom, type SolarEphemeris } from "../solarPosition.js";
 import {
-  adaptEv100, computeSkyIllumination, createSkyDomeGeometry, fillSkyDome, groundLightSine, groundLightTable, heightShare, horizonDipDeg, luminance,
-  meterEv100, observerAt, parseUtcDate, PHOTOMETRY, starEv100, whiteLuminanceForEv100, type SkyDomeGeometry, type SkyIllumination, type SkyObserver,
+  adaptMeteredSkyEv100, computeSkyIllumination, createSkyDomeGeometry, fillSkyDome, groundLightSine, groundLightTable, heightShare, horizonDipDeg, luminance,
+  DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE, DEFAULT_STAR_EXPOSURE_CURVE, meterEv100, nightLightsEv100, observerAt, parseUtcDate, PHOTOMETRY, starEv100, whiteLuminanceForEv100, type NightLightsExposureCurve, type SkyDomeGeometry, type SkyIllumination, type SkyMeterPolicy, type SkyObserver, type StarExposureCurve,
 } from "../skyState.js";
-import { illuminancePerRadiance, luminancePerRadiance, radianceAboveFloor, type NightLightPhotometry } from "../nightLights.js";
-import { blackBodyTint, celestialToEcefMatrix, loadStarCatalogue, starDirections, yearsFromJ2000, type Matrix3, type StarCatalogue } from "../stars.js";
+import { illuminancePerRadiance, luminancePerRadiance, nightLightsVisibleAtEv100, radianceAboveFloor, type NightLightPhotometry } from "../nightLights.js";
+import { blackBodyTint, celestialToEcefMatrix, createProgressiveStarCatalogue, requiredStarTierCount, starDirections, yearsFromJ2000, type Matrix3, type ProgressiveStarCatalogue, type ProgressiveStarCatalogueStatus, type StarCatalogue, type StarTierLoader } from "../stars.js";
 import { createGroundLightProbe, type GroundLightProbe } from "./createGroundLightProbe.js";
 import { createNightLights, type NightLights, type NightLightsOptions, type NightLightsState } from "./createNightLights.js";
-import { createStarField, starImageMean, starPixelAngleChanged, starsCouldShow, type StarField, type StarFieldCost } from "./createStarField.js";
+import { createStarField, STAR_FADE_HEADROOM_MAG, starImageMean, starPixelAngleChanged, starsCouldShow, visibleStarMagnitudeLimit, type StarField, type StarFieldCost } from "./createStarField.js";
 import { cleanupAll } from "./cleanup.js";
 import { DISPLAY_GAMMA, RAD_TO_DEG } from "../units.js";
-import type { SkyTerrainPorts, NightTilePorts, TerrainLighting, TerrainNightLighting } from "./ports.js";
+import { AERIAL_STATIC_LUT_LAYOUT, buildAerialStaticLuts, type AerialStaticLuts } from "../aerialPerspective.js";
+import type { SkyTerrainPorts, NightTilePorts, TerrainAerialPerspective, TerrainLighting, TerrainNightLighting, TerrainSurfaceLighting } from "./ports.js";
 import type { SkyEcefToGeodetic } from "../skyState.js";
 import { createSunLensFlare } from "./createSunLensFlare.js";
 import { sunHorizonWeight, type LensFlareState } from "./lensFlareModel.js";
@@ -51,8 +57,35 @@ import { sunHorizonWeight, type LensFlareState } from "./lensFlareModel.js";
  * marker or a compass, changes brightness with the hour.
  */
 
-/** The dome's radius, m: past every camera's far plane, which this mesh ignores, so it sits behind all else. */
+/** Large enough to preserve the dome's angular geometry when the scene uses large world coordinates. */
 const DOME_RADIUS_METERS = 1e10;
+
+/** Keep the dome behind terrain using the same projection and depth range as that terrain. */
+class SkyDomeDepth extends MaterialPluginBase {
+  constructor(material: StandardMaterial) {
+    super(material, "SkyDomeDepth", 100, undefined, true, true);
+  }
+
+  override isCompatible(language: ShaderLanguage): boolean {
+    return language === ShaderLanguage.GLSL || language === ShaderLanguage.WGSL;
+  }
+
+  override getCustomCode(shaderType: string, language = ShaderLanguage.GLSL) {
+    if (shaderType !== "vertex") return null;
+    const position = language === ShaderLanguage.WGSL ? "vertexOutputs.position" : "gl_Position";
+    return { CUSTOM_VERTEX_MAIN_END: `
+      #ifdef USE_REVERSE_DEPTHBUFFER
+        #ifdef IS_NDC_HALF_ZRANGE
+          ${position}.z = 0.0;
+        #else
+          ${position}.z = -${position}.w;
+        #endif
+      #else
+        ${position}.z = ${position}.w;
+      #endif
+    ` };
+  }
+}
 /** The Sun's fastest motion in the sky, degrees per second: a turn of the Earth a day. */
 const SUN_DEGREES_PER_SECOND = 360 / 86_400;
 /** The height the air's density is followed by the haze layer below, and by the air above, m. */
@@ -70,6 +103,8 @@ const GROUND_READING_CHANGE = 0.02;
 /** Switches' sines above and below any height of the Sun's: lamps on everywhere, and off everywhere. */
 const LAMPS_ALL_ON = 2;
 const LAMPS_ALL_OFF = -2;
+/** Extra magnitude margin before trimming loaded faint star tiers, avoiding download thrash across minor exposure changes. */
+const STAR_TIER_SHRINK_HYSTERESIS_MAG = 1.0;
 
 export interface SkyCost {
   /** Building the atmosphere's tables, the last time its parameters changed. */
@@ -108,6 +143,8 @@ export interface SkyNightLights {
    * Sun's height here. Null where no tile here holds the place.
    */
   below: { radiance: number; illuminanceLux: number; luminance: number; on: boolean } | null;
+  /** True when night lights are on in settings but too dim to show at the current exposure, so downloads and hot tile memory are suspended. */
+  exposureHidden?: boolean;
 }
 
 export interface SkyEnvironment {
@@ -121,9 +158,13 @@ export interface SkyEnvironment {
   /** What the meter reads, whether or not it is followed, and what adaptation makes of it. */
   meteredEv100: number;
   adaptedEv100: number;
+  /** Which low-altitude metering reference is active: camera viewpoint or zero-ellipsoid surface reference. */
+  meterPolicy: SkyMeterPolicy;
+  /** Reference datum height used by the terrestrial meter, m above the ellipsoid. */
+  terrestrialReferenceHeightMeters: number;
   /**
-   * Where the meter reads: 0 the light at the viewpoint, 1 the light on level
-   * ground below, by the viewpoint's height through
+   * Where the meter reads: 0 the low-altitude meter (viewpoint or terrestrial surface reference),
+   * 1 the light on level ground below, by the viewpoint's height through
    * `sky.exposure.groundMeterAltitude`; between, a share of the way in stops.
    */
   meterGroundShare: number;
@@ -140,17 +181,29 @@ export interface SkyEnvironment {
   groundLight: { source: GroundLightSource; luminance: Rgb; latencyMs: number | null };
   /** The stars drawn, or null with stars off or their catalogue not here. */
   stars: StarFieldCost | null;
-  /** The exposure the stars are shown at: the scene's near the ground, darker towards the top of the air by `sky.stars.daylightAltitude`. */
+  /** The exposure the stars are shown at: the scene's in physically faithful mode, or mapped through the two-point star curve masked by the sky's own luminance. */
   starEv100: number;
+  /** The exposure street and city lights are shown at: the scene's in physically faithful mode (or fixed exposure), or mapped through the two-point night-lights curve. */
+  nightLightsEv100: number;
   /**
    * The stars' catalogue: not asked for while no star could show at the
    * exposure in use, as by day; on its way; or here. Null with stars off.
    */
   starCatalogue: "not needed" | "loading" | "loaded" | null;
+  /** Progressive star catalogue tier status (loaded/loading tiers and hot JS bytes), or null when off or using a custom monolithic loader. */
+  starCatalogueStatus?: ProgressiveStarCatalogueStatus | null;
   /** The night lights, or null while they are off or the imagery is not lit. */
   nightLights: SkyNightLights | null;
   /** Current lens visibility, including asynchronous GPU readback readiness. */
   lensFlare: LensFlareState;
+  /** Finite-segment aerial perspective status, GPU memory and fallback reason. */
+  aerialPerspective: {
+    mode: "off" | "on";
+    status: "off" | "ready" | "unsupported";
+    reason: string | null;
+    gpuBytes: number;
+    buildMs: number;
+  };
   cost: SkyCost;
 }
 
@@ -220,8 +273,10 @@ export interface SkyRuntimeOptions {
   clock: () => number;
   timers: SkyTimers;
   isHidden: () => boolean;
-  /** Stars' catalogue; `loadStarCatalogue` when omitted. */
+  /** Stars' catalogue; progressive tier imports are used when omitted. */
   loadStars?: () => Promise<StarCatalogue>;
+  /** Progressive star catalogue tier loader (ignored if `loadStars` is supplied). */
+  loadStarTier?: StarTierLoader;
   /** The ground probe, replaceable for tests. */
   createGroundProbe?: typeof createGroundLightProbe;
   /** Called with each chunk of a night light tile's bytes as it arrives, for the download meter. */
@@ -247,11 +302,11 @@ const EVALUATED_IDS = [
   "sky.stars.atmosphere",
 ] as const;
 const PRESENTED_IDS = [
-  "sky.exposure.mode", "sky.exposure.meterRange", "sky.exposure.ev100", "sky.exposure.adaptation", "sky.exposure.groundMeterAltitude", "sky.surface.lighting",
-  "sky.surface.albedoScale", "renderer.exposureEV", "sky.stars.mode", "sky.stars.limitingMagnitude", "sky.stars.sizePx",
-  "sky.stars.daylightAltitude", "sky.groundLight.mode", "sky.nightLights.mode", "sky.nightLights.colourTemperature",
+  "sky.exposure.mode", "sky.exposure.meterPolicy", "sky.exposure.meterRange", "sky.exposure.ev100", "sky.exposure.adaptation", "sky.exposure.groundMeterAltitude", "sky.surface.lighting",
+  "sky.surface.albedoScale", "renderer.exposureEV", "sky.stars.mode", "sky.stars.exposure", "sky.stars.limitingMagnitude", "sky.stars.sizePx",
+  "sky.stars.curveSceneEv", "sky.stars.curveStarEv", "sky.groundLight.mode", "sky.nightLights.mode", "sky.nightLights.exposure", "sky.nightLights.curveSceneEv", "sky.nightLights.curveLightEv", "sky.nightLights.colourTemperature",
   "sky.nightLights.floor", "sky.nightLights.radiancePerEmittance", "sky.nightLights.groundReflectance",
-  "sky.nightLights.switchIlluminance", "sky.exposure.lensFlare",
+  "sky.nightLights.switchIlluminance", "sky.exposure.lensFlare", "sky.atmosphere.aerialPerspective",
 ] as const;
 /** Settings the night lights' tiles follow at the next frame: which are downloaded, kept and shown. */
 const NIGHT_LOADING_IDS = [
@@ -295,6 +350,25 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     const value = settings.get("sky.nightLights.mode");
     return value === "off" || value === "picture" ? value : "light";
   };
+  const meterPolicy = (): SkyMeterPolicy => (settings.get("sky.exposure.meterPolicy") === "terrestrial" ? "terrestrial" : "viewpoint");
+  const starExposureMode = (): StarExposureMode => (settings.get("sky.stars.exposure") === "physical" ? "physical" : "optimized");
+  const starCurve = (): StarExposureCurve => {
+    const sceneEv = settings.get("sky.stars.curveSceneEv");
+    const starEv = settings.get("sky.stars.curveStarEv");
+    return {
+      sceneEv: isNumberRange(sceneEv) ? { ...sceneEv } : { ...DEFAULT_STAR_EXPOSURE_CURVE.sceneEv },
+      starEv: isNumberRange(starEv) ? { ...starEv } : { ...DEFAULT_STAR_EXPOSURE_CURVE.starEv },
+    };
+  };
+  const nightLightsExposureMode = (): NightLightsExposureMode => (settings.get("sky.nightLights.exposure") === "physical" ? "physical" : "optimized");
+  const nightLightsCurve = (): NightLightsExposureCurve => {
+    const sceneEv = settings.get("sky.nightLights.curveSceneEv");
+    const lightEv = settings.get("sky.nightLights.curveLightEv");
+    return {
+      sceneEv: isNumberRange(sceneEv) ? { ...sceneEv } : { ...DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE.sceneEv },
+      lightEv: isNumberRange(lightEv) ? { ...lightEv } : { ...DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE.lightEv },
+    };
+  };
   const nightPhotometry = (): NightLightPhotometry => ({
     radiancePerEmittance: number("sky.nightLights.radiancePerEmittance"),
     groundReflectance: number("sky.nightLights.groundReflectance"),
@@ -312,6 +386,21 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
 
   let atmosphere: Atmosphere | null = null;
   let atmosphereKey = "";
+  let aerialGpu: {
+    key: string;
+    staticLuts: AerialStaticLuts;
+    lutTexture: RawTexture;
+    gpuBytes: number;
+    buildMs: number;
+  } | null = null;
+  const aerialDirection = new Vector3();
+  let activeTerrainAerial: (TerrainAerialPerspective & {
+    eyeRadiusMeters: number;
+    eyePosition: [number, number, number];
+    eyeUp: [number, number, number];
+    sunDirection: [number, number, number];
+    params: [number, number, number, number];
+  }) | null = null;
   let groundTable: Float32Array | null = null;
   let ephemeris: SolarEphemeris | null = null;
   let lunar: LunarEphemeris | null = null;
@@ -321,6 +410,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   let lastMoonLocal: [number, number, number] | null = null;
   let lastDensity = 0;
   let lastDipDeg = 0;
+  let presentedObserver: SkyObserver | null = null;
+  let presentedDipDeg = 0;
   const cost: SkyCost = { tablesMs: 0, tableBytes: 0, illuminationMs: 0, domeMs: 0, domeSamples: 0, moonSamples: 0, domeVertices: 0, computations: 0 };
   // Away from the page: one request outstanding, the latest one waiting behind it.
   let evaluator: SkyEvaluator | null = options.evaluator ?? null;
@@ -346,8 +437,28 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
 
   let catalogue: StarCatalogue | null = null;
   let catalogueLoading = false;
+  let inShowStars = false;
   /** What the last look at the stars found of their catalogue. */
   let catalogueState: SkyEnvironment["starCatalogue"] = null;
+  const progressiveCatalogue: ProgressiveStarCatalogue | null = options.loadStars
+    ? null
+    : createProgressiveStarCatalogue({
+        loadTier: options.loadStarTier,
+        onChange(nextCatalogue) {
+          if (disposed) return;
+          catalogue = nextCatalogue;
+          starKey = "";
+          if (!nextCatalogue) {
+            starInputs = null;
+            starSamples = null;
+          }
+          if (!inShowStars) {
+            if (nextCatalogue && evaluator && (options.starAtmosphere ?? settings.get("sky.stars.atmosphere")) !== "page") evaluate = true;
+            present = true;
+            options.requestRender();
+          }
+        },
+      });
   let stars: StarField | null = null;
   let starCost: StarFieldCost | null = null;
   let starPixelAngle = 0;
@@ -372,6 +483,12 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   let nightLights: NightLights | null = null;
   /** The place below the viewpoint the night lights were last looked up at. */
   let nightPlace: SkyObserver | null = null;
+  let nightLightsVisible = false;
+  let nightLightsExposureHidden = false;
+  const EMPTY_NIGHT_LIGHTS_STATE: NightLightsState = {
+    window: null, pending: null, needed: 0, here: 0, loading: 0, failed: 0,
+    memoryBytes: 0, gpuBytes: 0, downloadedBytes: 0, error: null,
+  };
   /** The lamps' switch as a sine of the Sun's height, and what it was found from. */
   let lampSwitch: { table: Float32Array; solarLux: number; lux: number; sine: number } | null = null;
 
@@ -408,16 +525,18 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   }
 
   /** A point of the scene as an observer on the Earth, or null where it is no place on it. */
-  function observerAtScene(position: Vector3): SkyObserver | null {
-    const world = options.getWorldMatrix();
+  function observerAtScene(position: Vector3, world = options.getWorldMatrix()): SkyObserver | null {
     const ecef = world ? Vector3.TransformCoordinates(position, world.invertToRef(fromScene)) : position;
     if (![ecef.x, ecef.y, ecef.z].every(Number.isFinite) || ecef.length() < LEAST_VIEWPOINT_RADIUS_METERS) return null;
     return observerAt(ecef.x, ecef.y, ecef.z, options.ecefToGeodetic);
   }
 
-  function viewpoint(): SkyObserver | null {
+  function viewpoint(world: Matrix | null): SkyObserver | null {
     const camera = scene.activeCamera;
-    return camera ? observerAtScene(camera.globalPosition) : null;
+    if (!camera) return null;
+    // Navigation may have moved the camera since Babylon last resolved globalPosition.
+    camera.getViewMatrix();
+    return observerAtScene(camera.globalPosition, world);
   }
 
   /** Takes a direction of the Earth's axes into the scene's, normalized: the world matrix may turn, scale or mirror them. */
@@ -492,6 +611,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     material.backFaceCulling = false;
     material.disableDepthWrite = true;
     material.fogEnabled = false;
+    new SkyDomeDepth(material);
     const mesh = new Mesh("sky-dome", scene);
     mesh.setVerticesData(VertexBuffer.PositionKind, positions, true);
     mesh.setVerticesData(VertexBuffer.ColorKind, colors, true, 4);
@@ -500,7 +620,6 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     mesh.material = material;
     // Centred on whichever camera draws it, behind everything, and never culled or picked.
     mesh.infiniteDistance = true;
-    mesh.ignoreCameraMaxZ = true;
     mesh.alwaysSelectAsActiveMesh = true;
     mesh.doNotSyncBoundingInfo = true;
     mesh.isPickable = false;
@@ -508,6 +627,31 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     mesh.rotationQuaternion = Quaternion.Identity();
     dome = { mesh, material, geometry, positions, colors, key, writtenScale: null };
     return dome;
+  }
+
+  const domeUp = new Vector3(), domeForward = new Vector3(), domeSide = new Vector3(), domeLevel = new Vector3();
+  const domeThird = new Vector3(), domeRotation = new Matrix();
+  function orientDome(observer: SkyObserver, sun: readonly [number, number, number], world: Matrix | null): void {
+    if (!dome) return;
+    domeUp.set(...observer.up);
+    domeForward.set(...sun);
+    Vector3.CrossToRef(domeForward, domeUp, domeThird);
+    if (domeThird.lengthSquared() < 1e-18) {
+      domeForward.set(...observer.north);
+      Vector3.CrossToRef(domeForward, domeUp, domeThird);
+    }
+    if (world) {
+      Vector3.TransformNormalToRef(domeUp, world, domeUp);
+      Vector3.TransformNormalToRef(domeForward, world, domeForward);
+      Vector3.TransformNormalToRef(domeThird, world, domeThird);
+    }
+    domeUp.normalize();
+    Vector3.CrossToRef(domeForward, domeUp, domeSide).normalize();
+    Vector3.CrossToRef(domeUp, domeSide, domeLevel).normalize();
+    Matrix.FromXYZAxesToRef(domeLevel, domeUp, domeSide, domeRotation);
+    Quaternion.FromRotationMatrixToRef(domeRotation, dome.mesh.rotationQuaternion!);
+    // Keep the Moon's side on a mirrored world's corresponding side of the dome.
+    dome.mesh.scaling.z = Vector3.Dot(domeThird, domeSide) < 0 ? -1 : 1;
   }
 
   function disposeStars(): void {
@@ -534,7 +678,108 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     const previous = nightLights;
     nightLights = null;
     nightPlace = null;
+    nightLightsVisible = false;
+    nightLightsExposureHidden = false;
     previous?.dispose();
+  }
+
+  function disposeAerialGpu(): void {
+    activeTerrainAerial = null;
+    if (!aerialGpu) return;
+    const prev = aerialGpu;
+    aerialGpu = null;
+    cleanupAll("Aerial perspective texture disposal failed.", [
+      () => prev.lutTexture.dispose(),
+    ]);
+  }
+
+  function resolveAerialPerspective(
+    state: SkyIllumination,
+    scale: number,
+  ): { aerial: TerrainAerialPerspective | null; status: SkyEnvironment["aerialPerspective"] } {
+    const mode = settings.get("sky.atmosphere.aerialPerspective") === "on" ? "on" : "off";
+    if (mode === "off") {
+      disposeAerialGpu();
+      return { aerial: null, status: { mode: "off", status: "off", reason: null, gpuBytes: 0, buildMs: 0 } };
+    }
+    const engine = scene.getEngine() as { isWebGPU?: boolean; webGLVersion?: number };
+    if (!engine.isWebGPU && "webGLVersion" in engine && Number(engine.webGLVersion) < 2) {
+      disposeAerialGpu();
+      return {
+        aerial: null,
+        status: { mode: "on", status: "unsupported", reason: "Requires WebGPU or WebGL 2 (WebGL 1 fallback)", gpuBytes: 0, buildMs: 0 },
+      };
+    }
+    if (scene.activeCamera && scene.activeCamera.cameraRigMode !== 0) {
+      disposeAerialGpu();
+      return {
+        aerial: null,
+        status: { mode: "on", status: "unsupported", reason: "Disabled for XR / stereo camera rig", gpuBytes: 0, buildMs: 0 },
+      };
+    }
+    if (!atmosphere) {
+      return {
+        aerial: null,
+        status: { mode: "on", status: "off", reason: "Waiting for atmosphere tables", gpuBytes: 0, buildMs: 0 },
+      };
+    }
+    const atmosphereChanged = !aerialGpu || aerialGpu.key !== atmosphereKey;
+    if (atmosphereChanged) {
+      const staticLuts = buildAerialStaticLuts(atmosphere, clock);
+      if (aerialGpu) {
+        aerialGpu.lutTexture.update(staticLuts.atlasHalf);
+        aerialGpu.key = atmosphereKey;
+        aerialGpu.staticLuts = staticLuts;
+        aerialGpu.gpuBytes = staticLuts.gpuBytes;
+        aerialGpu.buildMs = staticLuts.buildMs;
+      } else {
+        const lutTexture = RawTexture.CreateRGBATexture(
+          staticLuts.atlasHalf,
+          staticLuts.atlasWidth,
+          staticLuts.atlasHeight,
+          scene,
+          false,
+          false,
+          Texture.BILINEAR_SAMPLINGMODE,
+          Constants.TEXTURETYPE_HALF_FLOAT,
+        );
+        lutTexture.name = "skyAerialPerspectiveLut";
+        lutTexture.wrapU = Texture.CLAMP_ADDRESSMODE;
+        lutTexture.wrapV = Texture.CLAMP_ADDRESSMODE;
+        aerialGpu = {
+          key: atmosphereKey,
+          staticLuts,
+          lutTexture,
+          gpuBytes: staticLuts.gpuBytes,
+          buildMs: staticLuts.buildMs,
+        };
+      }
+    }
+    const liveRadius = ATMOSPHERE.planetRadiusMeters + Math.max(0, state.observer.altitudeMeters);
+    const params: [number, number, number, number] = [
+      liveRadius,
+      state.solarIlluminanceLux * scale,
+      aerialGpu!.staticLuts.aerosolOpticalDepth,
+      1 / AERIAL_STATIC_LUT_LAYOUT.msFp16Scale,
+    ];
+    activeTerrainAerial = {
+      lutTexture: aerialGpu!.lutTexture,
+      eyePosition: [0, 0, 0],
+      eyeRadiusMeters: liveRadius,
+      eyeUp: [0, 0, 0],
+      sunDirection: [0, 0, 0],
+      params,
+    };
+    return {
+      aerial: activeTerrainAerial,
+      status: {
+        mode: "on",
+        status: "ready",
+        reason: null,
+        gpuBytes: aerialGpu!.gpuBytes,
+        buildMs: aerialGpu!.buildMs,
+      },
+    };
   }
 
   function disposeLensFlare(): void {
@@ -586,7 +831,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     const sine = lampSwitchSine();
     if (sine === null || !illumination) return false;
     const [x, y, z] = place.ecef;
-    const sun = illumination.sunDirection;
+    const sun = illumination.surfaceSunDirection;
     return (x * sun[0] + y * sun[1] + z * sun[2]) / Math.hypot(x, y, z) <= sine;
   }
 
@@ -603,9 +848,14 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   function readNightLights(): SkyNightLights | null {
     if (disposed) return null;
     const mode = nightLightsMode();
-    if (!nightLights || mode === "off") return null;
+    if (mode === "off" || settings.get("sky.surface.lighting") === "photograph") return null;
     const sine = lampSwitchSine();
-    return { mode, state: nightLights.getState(), switchSunDeg: sine === null ? null : Math.asin(sine) * RAD_TO_DEG, below: nightBelow() };
+    const switchSunDeg = sine === null ? null : Math.asin(sine) * RAD_TO_DEG;
+    if (nightLightsExposureHidden) {
+      return { mode, state: nightLights?.getState() ?? EMPTY_NIGHT_LIGHTS_STATE, switchSunDeg, below: null, exposureHidden: true };
+    }
+    if (!nightLights) return null;
+    return { mode, state: nightLights.getState(), switchSunDeg, below: nightBelow(), exposureHidden: false };
   }
 
   /**
@@ -613,12 +863,47 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
    * them. The lamps below light surfaces from beneath as the ground does: a
    * change there, or their switching, shows the sky again.
    */
+  function resolveSceneExposure(state: SkyIllumination) {
+    const activeMeterPolicy = meterPolicy();
+    const meterGroundShare = groundMeterShare(state.observer.altitudeMeters);
+    const meter = meterEv100(state, meterGroundShare, activeMeterPolicy);
+    const { meteredEv100 } = meter;
+    const { ev100, exposureHeld, adaptedEv100 } = exposure(state, meter, meterGroundShare);
+    return { activeMeterPolicy, meterGroundShare, meteredEv100, ev100, exposureHeld, adaptedEv100 };
+  }
+
+  function nightLightsExposure(ev100: number): number {
+    if (settings.get("sky.exposure.mode") === "fixed") return ev100;
+    return nightLightsEv100(ev100, nightLightsExposureMode(), nightLightsCurve());
+  }
+
   function updateNightLights(observer: SkyObserver, sun: readonly [number, number, number]): void {
-    if (nightLightsMode() === "off" || settings.get("sky.surface.lighting") === "photograph") {
-      if (nightLights) {
+    const mode = nightLightsMode();
+    if (mode === "off" || settings.get("sky.surface.lighting") === "photograph") {
+      if (nightLights || nightLightsExposureHidden) {
         disposeNightLights();
         present = true;
       }
+      return;
+    }
+    if (illumination) {
+      const { ev100 } = resolveSceneExposure(illumination);
+      const lampsEv100 = nightLightsExposure(ev100);
+      const visible = nightLightsVisibleAtEv100(mode, nightPhotometry(), number("sky.surface.albedoScale"), lampsEv100, nightLightsVisible);
+      if (!visible) {
+        const changed = nightLightsVisible || !nightLightsExposureHidden;
+        nightLightsVisible = false;
+        nightLightsExposureHidden = true;
+        nightPlace = observer;
+        if (nightLights) nightLights.update({ latDeg: observer.latDeg, lonDeg: observer.lonDeg, altitudeMeters: observer.altitudeMeters, sun, visible: false });
+        if (changed) present = true;
+        return;
+      }
+      if (nightLightsExposureHidden) present = true;
+      nightLightsVisible = true;
+      nightLightsExposureHidden = false;
+    } else if (!nightLights) {
+      // Wait for the first sky illumination sample so we know the scene exposure before downloading tiles.
       return;
     }
     nightLights ??= (options.createNightLights ?? createNightLights)({
@@ -630,7 +915,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       now: clock,
       timers,
     });
-    nightLights.update({ latDeg: observer.latDeg, lonDeg: observer.lonDeg, altitudeMeters: observer.altitudeMeters, sun });
+    nightLights.update({ latDeg: observer.latDeg, lonDeg: observer.lonDeg, altitudeMeters: observer.altitudeMeters, sun, visible: true });
     nightPlace = observer;
     const shown = environment?.nightLights?.below ?? null;
     const below = nightBelow();
@@ -653,6 +938,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     illumination = null;
     lastSunLocal = null;
     lastMoonLocal = null;
+    presentedObserver = null;
     cost.computations = 0;
     generation += 1;
     evaluationAbort?.abort(new DOMException("Sky generation retired.", "AbortError"));
@@ -666,9 +952,17 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       () => previousSky?.dispose(),
       disposeDome,
       disposeStars,
+      () => {
+        if (progressiveCatalogue) {
+          progressiveCatalogue.trimToMagnitude(-Infinity);
+          catalogue = null;
+          catalogueState = null;
+        }
+      },
       disposeProbe,
       disposeNightLights,
       disposeLensFlare,
+      disposeAerialGpu,
       () => {
         if (ownedBackground && scene.clearColor === ownedBackground && previousBackground) scene.clearColor = previousBackground;
       },
@@ -687,9 +981,9 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
    * stop: all of the way as a camera does, or part of it, so that dusk and
    * night stay darker than day as eyes see them.
    */
-  function exposure(meteredEv100: number, zenithEv100: number): Pick<SkyEnvironment, "ev100" | "exposureHeld" | "adaptedEv100"> {
-    if (settings.get("sky.exposure.mode") === "fixed") return { ev100: number("sky.exposure.ev100"), exposureHeld: null, adaptedEv100: meteredEv100 };
-    const adaptedEv100 = adaptEv100(meteredEv100, zenithEv100, number("sky.exposure.adaptation"));
+  function exposure(state: SkyIllumination, meter: ReturnType<typeof meterEv100>, groundShare: number): Pick<SkyEnvironment, "ev100" | "exposureHeld" | "adaptedEv100"> {
+    if (settings.get("sky.exposure.mode") === "fixed") return { ev100: number("sky.exposure.ev100"), exposureHeld: null, adaptedEv100: meter.meteredEv100 };
+    const adaptedEv100 = adaptMeteredSkyEv100(state, meter, number("sky.exposure.adaptation"), groundShare);
     const range = settings.get("sky.exposure.meterRange");
     if (!isNumberRange(range)) return { ev100: adaptedEv100, exposureHeld: null, adaptedEv100 };
     if (adaptedEv100 < range.min) return { ev100: range.min, exposureHeld: "dark", adaptedEv100 };
@@ -712,17 +1006,14 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   }
 
   /**
-   * The exposure the stars are shown at: the scene's, moved towards the
-   * darkest the metered range allows as the viewpoint rises through
-   * `sky.stars.daylightAltitude`. A fixed exposure is for comparing pictures,
-   * and holds the stars as it holds all else.
+   * The exposure the stars are shown at: the scene's in fixed or physically
+   * faithful mode, or mapped through the altitude-independent two-point star
+   * curve masked by the sky's own reflected-light luminance.
    */
-  function starExposure(altitudeMeters: number, ev100: number): number {
+  function starExposure(state: SkyIllumination, ev100: number): number {
     if (settings.get("sky.exposure.mode") === "fixed") return ev100;
-    const range = settings.get("sky.exposure.meterRange");
-    const heights = settings.get("sky.stars.daylightAltitude");
-    if (!isNumberRange(range) || !isNumberRange(heights)) return ev100;
-    return starEv100(ev100, range.min, altitudeMeters, heights.min * 1000, heights.max * 1000);
+    const skyLuminance = luminance(state.skyIlluminance) / Math.PI;
+    return starEv100(ev100, skyLuminance, starExposureMode(), starCurve());
   }
 
   /** The reflectance one unit of imagery's linear colour stands for, over π, over white: a factor per lux. */
@@ -766,9 +1057,9 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   function show(kind: Exclude<SkyModel, "off">): void {
     const state = illumination;
     if (!state || !directLight || !skyLight) return;
-    const meterGroundShare = groundMeterShare(state.observer.altitudeMeters);
-    const { meteredEv100, zenithEv100 } = meterEv100(state, meterGroundShare);
-    const { ev100, exposureHeld, adaptedEv100 } = exposure(meteredEv100, zenithEv100);
+    const { activeMeterPolicy, meterGroundShare, meteredEv100, ev100, exposureHeld, adaptedEv100 } = resolveSceneExposure(state);
+    const lampsEv100 = nightLightsExposure(ev100);
+    const lampsScale = 1 / whiteLuminanceForEv100(lampsEv100);
     const whiteLuminance = whiteLuminanceForEv100(ev100);
     const scale = 1 / whiteLuminance;
 
@@ -793,14 +1084,23 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     const groundSource = groundLightMode();
     const night = readNightLights();
     const lampTint = blackBodyTint(number("sky.nightLights.colourTemperature"));
+    const lampsActive = night !== null && !night.exposureHidden;
     // Uniform ground sends up, besides the sky's light, the lamps' below as the satellite saw them while they are on; a rendered reading sees them drawn.
-    const lamps = night?.below?.on ? night.below.luminance : 0;
+    const lamps = lampsActive && night?.below?.on ? night.below.luminance : 0;
     const ground: Rgb = groundSource === "off" ? [0, 0, 0]
       : groundSource === "rendered" && groundReading ? groundReading.luminance
         : [state.groundLuminance[0] + lamps * lampTint[0], state.groundLuminance[1] + lamps * lampTint[1], state.groundLuminance[2] + lamps * lampTint[2]];
-    skyLight.groundColor.set(ground[0] * scale, ground[1] * scale, ground[2] * scale);
+    const groundDisplay: Rgb = groundSource === "uniform"
+      ? [
+          state.groundLuminance[0] * scale + lamps * lampTint[0] * lampsScale,
+          state.groundLuminance[1] * scale + lamps * lampTint[1] * lampsScale,
+          state.groundLuminance[2] * scale + lamps * lampTint[2] * lampsScale,
+        ]
+      : [ground[0] * scale, ground[1] * scale, ground[2] * scale];
+    skyLight.groundColor.set(groundDisplay[0], groundDisplay[1], groundDisplay[2]);
     skyLight.intensity = 1;
 
+    const aerialResolved = resolveAerialPerspective(state, scale);
     // Map imagery: by the Sun's and the Moon's height at each pixel's place, by the light below the viewpoint, or as photographed.
     let surfaceFactor: Rgb | null = null;
     const surface = settings.get("sky.surface.lighting");
@@ -810,23 +1110,41 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       surfaceFactor = [state.groundIlluminance[0] * reflect, state.groundIlluminance[1] * reflect, state.groundIlluminance[2] * reflect];
       const perPoint = surface !== "viewpoint";
       const centre = world ? Vector3.TransformCoordinates(Vector3.Zero(), world) : Vector3.Zero();
-      const moonScene = moon ? toScene(...moon.direction) : sun;
+      const surfaceSun = toScene(...state.surfaceSunDirection);
+      const surfaceMoon = state.surfaceMoonDirection ? toScene(...state.surfaceMoonDirection) : surfaceSun;
       const nightLight = Math.PI * state.nightLuminance * reflect;
       // Per point each place's lamps follow the Sun there; one factor for all has them all as they are below the viewpoint.
       const switchSine = perPoint ? lampSwitchSine() ?? LAMPS_ALL_ON : lampsOnAt(nightPlace ?? state.observer) ? LAMPS_ALL_ON : LAMPS_ALL_OFF;
+      // Surface-anchored lighting for lit PBR terrain materials: derived at zero ellipsoid height so terrain brightness is invariant to camera climb.
+      const surfSunLum = luminance(state.surfaceSunIlluminance);
+      const surfMoonLum = state.surfaceMoonDirectIlluminance ? luminance(state.surfaceMoonDirectIlluminance) : 0;
+      const surfDirectBody = state.surfaceMoonDirectIlluminance && surfMoonLum > surfSunLum
+        ? { illuminance: state.surfaceMoonDirectIlluminance, direction: surfaceMoon }
+        : { illuminance: state.surfaceSunIlluminance, direction: surfaceSun };
+      const albedoScale = number("sky.surface.albedoScale");
+      const surfaceLit: TerrainSurfaceLighting = {
+        directDirection: [surfDirectBody.direction.x, surfDirectBody.direction.y, surfDirectBody.direction.z],
+        directColor: [surfDirectBody.illuminance[0] * scale, surfDirectBody.illuminance[1] * scale, surfDirectBody.illuminance[2] * scale],
+        skyColor: [(state.surfaceSkyIlluminance[0] / Math.PI) * scale, (state.surfaceSkyIlluminance[1] / Math.PI) * scale, (state.surfaceSkyIlluminance[2] / Math.PI) * scale],
+        groundColor: groundDisplay,
+        localLightScale: albedoScale > 0 ? 1 / albedoScale : 1,
+      };
       const terrain: TerrainLighting = {
         perPoint,
         centre: [centre.x, centre.y, centre.z],
-        sunDirection: [sun.x, sun.y, sun.z],
-        moonDirection: [moonScene.x, moonScene.y, moonScene.z],
+        sunDirection: [surfaceSun.x, surfaceSun.y, surfaceSun.z],
+        moonDirection: [surfaceMoon.x, surfaceMoon.y, surfaceMoon.z],
         sunScale: [state.solarIlluminanceLux * reflect, state.solarIlluminanceLux * reflect, state.solarIlluminanceLux * reflect],
         moonScale: moon ? [moon.extraterrestrial[0] * reflect, moon.extraterrestrial[1] * reflect, moon.extraterrestrial[2] * reflect] : [0, 0, 0],
         ambient: perPoint ? [nightLight, nightLight, nightLight] : surfaceFactor,
         table: groundTable,
-        night: night ? nightLighting(night.mode, reflect, scale, lampTint, switchSine) : null,
+        night: lampsActive ? nightLighting(night.mode, imageryReflect(lampsScale), lampsScale, lampTint, switchSine) : null,
+        surfaceLit,
+        aerial: aerialResolved.aerial,
       };
       options.terrain.setLighting( terrain);
     } else {
+      activeTerrainAerial = null;
       options.terrain.setLighting( null);
     }
     applyGroundLights(scale);
@@ -847,18 +1165,9 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         mesh.updateVerticesData(VertexBuffer.ColorKind, colors, false, false);
         dome.writtenScale = scale;
       }
-      // The dome's own axes: +X towards the Sun's bearing, +Y up, +Z = X × Y in the Earth's axes.
-      const forward = toScene(...state.sunHorizontal);
-      const side = Vector3.Cross(forward, up).normalize();
-      const level = Vector3.Cross(up, side).normalize();
-      Quaternion.FromRotationMatrixToRef(Matrix.FromXYZAxesToRef(level, up, side, new Matrix()), mesh.rotationQuaternion!);
-      // A world that mirrors the Earth's axes flips the third: the Moon's side of the dome follows it.
-      const h = state.sunHorizontal, u = state.observer.up;
-      const third = toScene(h[1] * u[2] - h[2] * u[1], h[2] * u[0] - h[0] * u[2], h[0] * u[1] - h[1] * u[0]);
-      mesh.scaling.z = Vector3.Dot(third, side) < 0 ? -1 : 1;
     }
 
-    const starsEv100 = starExposure(state.observer.altitudeMeters, ev100);
+    const starsEv100 = starExposure(state, ev100);
     showStars(state, 1 / whiteLuminanceForEv100(starsEv100));
 
     backgroundLinear = [(state.skyIlluminance[0] / Math.PI) * scale, (state.skyIlluminance[1] / Math.PI) * scale, (state.skyIlluminance[2] / Math.PI) * scale];
@@ -871,6 +1180,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       ev100,
       meteredEv100,
       adaptedEv100,
+      meterPolicy: activeMeterPolicy,
+      terrestrialReferenceHeightMeters: state.terrestrialReferenceHeightMeters,
       meterGroundShare,
       exposureHeld,
       whiteLuminance,
@@ -878,9 +1189,12 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       groundLight: { source: groundSource, luminance: ground, latencyMs: groundSource === "rendered" ? groundReading?.latencyMs ?? null : null },
       stars: starCost,
       starEv100: starsEv100,
+      nightLightsEv100: lampsEv100,
       starCatalogue: catalogueState,
+      starCatalogueStatus: progressiveCatalogue && catalogueState !== null ? progressiveCatalogue.getStatus() : null,
       nightLights: night,
       lensFlare: lensFlare?.getState() ?? offFlare,
+      aerialPerspective: aerialResolved.status,
       cost: { ...cost },
     };
     for (const listener of [...listeners]) listener(environment);
@@ -909,14 +1223,17 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       starInputs = { catalogue, generation: ++starInputGeneration, years, magnitude, directions,
         vmag: catalogue.vmag.slice(0, count), colourIndex: catalogue.colourIndex.slice(0, count) };
     }
-    const meterRange = settings.get("sky.exposure.meterRange"), daylightAltitude = settings.get("sky.stars.daylightAltitude");
+    const meterRange = settings.get("sky.exposure.meterRange");
     const groundMeterAltitude = settings.get("sky.exposure.groundMeterAltitude");
     return { generation: starInputs.generation, toEcef: celestialToEcefMatrix(utcMs),
       catalogue: retainedStarGeneration === starInputs.generation ? undefined : { directions: starInputs.directions, vmag: starInputs.vmag,
         colourIndex: starInputs.colourIndex, solarIlluminanceAt1AuLux: PHOTOMETRY.solarIlluminanceLux },
       presentation: { mode: settings.get("sky.exposure.mode") === "fixed" ? "fixed" : "metered", ev100: number("sky.exposure.ev100"), adaptation: number("sky.exposure.adaptation"),
-        meterRange: isNumberRange(meterRange) ? { ...meterRange } : null, daylightAltitude: isNumberRange(daylightAltitude) ? { ...daylightAltitude } : null,
+        meterRange: isNumberRange(meterRange) ? { ...meterRange } : null,
+        starExposure: starExposureMode(),
+        starCurve: starCurve(),
         groundMeterAltitude: isNumberRange(groundMeterAltitude) ? { ...groundMeterAltitude } : null,
+        meterPolicy: meterPolicy(),
         sizePx: number("sky.stars.sizePx"), pixelAngle: pixelAngle(), imageMean: starImageMean() } };
   }
 
@@ -930,18 +1247,51 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   function showStars(state: SkyIllumination, scale: number): void {
     if (model() !== "dome" || settings.get("sky.stars.mode") === "off") {
       disposeStars();
+      if (progressiveCatalogue) {
+        inShowStars = true;
+        try { progressiveCatalogue.trimToMagnitude(-Infinity); } finally { inShowStars = false; }
+        catalogue = null;
+      }
       catalogueState = null;
       return;
     }
     const angle = pixelAngle();
-    if (!catalogue) {
-      // Fetched once a star could show: by day none can, and nothing is loaded for them.
-      const wanted = catalogueLoading
-        || starsCouldShow({ solarIlluminanceAt1AuLux: PHOTOMETRY.solarIlluminanceLux, scale, sizePx: number("sky.stars.sizePx"), pixelAngle: angle });
+    const limitingMagnitude = number("sky.stars.limitingMagnitude");
+    const sizePx = number("sky.stars.sizePx");
+    const visibilityView = { solarIlluminanceAt1AuLux: PHOTOMETRY.solarIlluminanceLux, scale, sizePx, pixelAngle: angle };
+    const visibleLimit = visibleStarMagnitudeLimit(visibilityView);
+    const canShow = starsCouldShow(visibilityView) && requiredStarTierCount(limitingMagnitude) > 0;
+    if (progressiveCatalogue) {
+      inShowStars = true;
+      try {
+        if (!canShow) {
+          // No star can reach visibility at this exposure: drop hot CPU/GPU star memory and cancel pending faint tier imports.
+          progressiveCatalogue.trimToMagnitude(-Infinity);
+          catalogue = null;
+          disposeStars();
+          catalogueState = "not needed";
+          return;
+        }
+        const desiredMagnitude = Math.min(limitingMagnitude, visibleLimit + STAR_FADE_HEADROOM_MAG);
+        void progressiveCatalogue.ensureForMagnitude(desiredMagnitude).catch(() => { /* Retryable on next frame. */ });
+        const trimCeiling = Math.min(limitingMagnitude, desiredMagnitude + STAR_TIER_SHRINK_HYSTERESIS_MAG);
+        progressiveCatalogue.trimToMagnitude(trimCeiling);
+        catalogue = progressiveCatalogue.getCatalogue();
+      } finally {
+        inShowStars = false;
+      }
+      if (!catalogue) {
+        catalogueState = progressiveCatalogue.getStatus().loading ? "loading" : "not needed";
+        return;
+      }
+      catalogueState = "loaded";
+    } else if (!catalogue) {
+      // Custom monolithic loader path (tests/benchmarks): fetched once a star could show.
+      const wanted = catalogueLoading || canShow;
       catalogueState = wanted ? "loading" : "not needed";
       if (wanted && !catalogueLoading) {
         catalogueLoading = true;
-        (options.loadStars ?? loadStarCatalogue)().then(loaded => {
+        options.loadStars!().then(loaded => {
           if (disposed) return;
           catalogue = loaded;
           if (evaluator && (options.starAtmosphere ?? settings.get("sky.stars.atmosphere")) !== "page") evaluate = true;
@@ -950,18 +1300,19 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         }, () => { if (!disposed) catalogueLoading = false; });
       }
       return;
+    } else {
+      catalogueState = "loaded";
     }
-    catalogueState = "loaded";
     if (!atmosphere) return;
-    // Drawn again only when the sky, the exposure or the view has changed: a reading of the ground's light changes none.
+    // Drawn again only when the sky, the exposure, the loaded catalogue prefix, or the view has changed.
     const transform = starWorldTransform();
-    const key = `${state.utcMs}|${state.observer.ecef.join(",")}|${atmosphereKey}|${scale}|${angle}|${number("sky.stars.limitingMagnitude")}|${number("sky.stars.sizePx")}|${starSamples?.illumination === state}|${options.starAtmosphere ?? settings.get("sky.stars.atmosphere")}|${transform}`;
+    const key = `${state.utcMs}|${state.observer.ecef.join(",")}|${atmosphereKey}|${scale}|${angle}|${limitingMagnitude}|${sizePx}|${catalogue.count}|${starSamples?.illumination === state}|${options.starAtmosphere ?? settings.get("sky.stars.atmosphere")}|${transform}`;
     if (stars && key === starKey) return;
     starKey = key;
     starWorld = transform;
     stars ??= createStarField(scene, { clock: options.clock });
     starPixelAngle = angle;
-    const years = yearsFromJ2000(state.utcMs), limitingMagnitude = number("sky.stars.limitingMagnitude");
+    const years = yearsFromJ2000(state.utcMs);
     const currentStarBatch = (options.starAtmosphere ?? settings.get("sky.stars.atmosphere")) !== "page"
       && starSamples?.illumination === state && starInputs?.catalogue === catalogue
       && starInputs.years === Math.round(years) && starInputs.magnitude === limitingMagnitude
@@ -978,7 +1329,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         scale,
         toScene: starToScene,
         limitingMagnitude,
-        sizePx: number("sky.stars.sizePx"),
+        sizePx,
         pixelAngle: starPixelAngle,
       });
     } finally {
@@ -1033,7 +1384,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       evaluate = true;
       return;
     }
-    const observer = viewpoint();
+    const world = options.getWorldMatrix();
+    const observer = viewpoint(world);
     if (!observer) return;
     const utcMs = instant();
     const angle = number("sky.update.sunAngle");
@@ -1064,7 +1416,20 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       const moved = Math.max(angleDeg(sunLocal, lastSunLocal), moonLocal && lastMoonLocal ? angleDeg(moonLocal, lastMoonLocal) : 0, dipMoved);
       if (moved > angle || Math.abs(density - lastDensity) > number("sky.update.densityChange")) evaluate = true;
     }
-    if (evaluator) {
+    // A discrete orbital jump must present the new limb in the same frame as the globe.
+    // The worker still handles ordinary motion. A jump can overtake its outstanding reply.
+    const orbitJump = evaluator && presentedObserver
+      && Math.max(observer.altitudeMeters, presentedObserver.altitudeMeters) >= ATMOSPHERE.thicknessMeters
+      && (Math.abs(dipDeg - presentedDipDeg) > 1 || angleDeg(observer.up, presentedObserver.up) > 2);
+    presentedObserver = observer;
+    presentedDipDeg = dipDeg;
+    if (orbitJump) {
+      generation += 1;
+      waiting = null;
+      evaluationAbort?.abort(new DOMException("Orbital viewpoint jumped.", "AbortError"));
+      evaluate = true;
+    }
+    if (evaluator && !orbitJump) {
       // Until the first result arrives the page shows no sky light; nothing is computed here.
       if (evaluate || (!illumination && !evaluating && !waiting)) {
         waiting = {
@@ -1135,6 +1500,11 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       // A map switch set its own background: the sky's goes back over it.
       applyBackground();
     }
+    // Keep the dome aligned with the current camera and floating world even
+    // while the worker computes its next radiance samples.
+    orientDome(observer, sunEcef, world);
+    const aerialSun = observer.altitudeMeters >= ATMOSPHERE.thicknessMeters ? sunEcef : illumination?.sunDirection ?? sunEcef;
+    updateAerialView(observer, aerialSun, world);
     if (!lighting && illumination) {
       lighting = true;
       options.onLightingChange(true);
@@ -1142,6 +1512,28 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     measureGroundLight();
     updateLensFlare(kind);
     scheduleClock();
+  }
+
+  function updateAerialView(observer: SkyObserver, sunEcef: readonly [number, number, number], world: Matrix | null): void {
+    const aerial = activeTerrainAerial;
+    const eye = scene.activeCamera?.globalPosition;
+    if (!aerial || !eye) return;
+    // The rendered camera owns the entire ray. The worker's sample only owns the LUT.
+    aerial.eyePosition[0] = eye.x;
+    aerial.eyePosition[1] = eye.y;
+    aerial.eyePosition[2] = eye.z;
+    aerial.eyeRadiusMeters = ATMOSPHERE.planetRadiusMeters + Math.max(0, observer.altitudeMeters);
+    aerial.params[0] = aerial.eyeRadiusMeters;
+    writeAerialDirection(aerial.eyeUp, observer.up, world);
+    writeAerialDirection(aerial.sunDirection, sunEcef, world);
+  }
+
+  function writeAerialDirection(out: [number, number, number], from: readonly [number, number, number], world: Matrix | null): void {
+    if (world) Vector3.TransformNormalFromFloatsToRef(...from, world, aerialDirection).normalize();
+    else aerialDirection.set(...from);
+    out[0] = aerialDirection.x;
+    out[1] = aerialDirection.y;
+    out[2] = aerialDirection.z;
   }
 
   /** Sends the waiting request once nothing is outstanding. */
@@ -1271,6 +1663,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       evaluator = null;
       waiting = null;
       cleanupAll("Sky runtime disposal failed.", [
+        () => progressiveCatalogue?.dispose(),
         () => usedEvaluator?.dispose(),
         () => turnOff(false),
         stopWatching,

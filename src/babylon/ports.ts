@@ -3,6 +3,45 @@ import type { Rgb } from "../atmosphere.js";
 type Vec3 = readonly [number, number, number];
 
 /**
+ * Surface-anchored direct, sky and ground light for lit PBR terrain materials
+ * (such as lit 3D Tiles), computed at zero ellipsoid height below the observer
+ * so terrain brightness is invariant to camera climb while aircraft remain on
+ * the scene's altitude-specific lights.
+ */
+/**
+ * Finite-segment atmospheric transfer (aerial perspective) uniforms and static
+ * 2D lookup tables bound on eligible terrain materials. Uses the exact same
+ * physical atmosphere model as the sky dome, evaluated in linear light.
+ */
+export interface TerrainAerialPerspective {
+  /** RGBA16F static atmosphere atlas (64×64, 32 KiB): rows 0..31 hold sun transmittance, rows 32..63 hold scaled multiple scattering. */
+  lutTexture: BaseTexture;
+  /** Observer position in scene coordinates before floating-origin subtraction, m. */
+  eyePosition: Vec3;
+  /** Live radius in the atmospheric model, m. */
+  eyeRadiusMeters?: number;
+  /** Unit vector radially outward from Earth centre at the observer, in scene coordinates. */
+  eyeUp: Vec3;
+  /** Unit vector toward the Sun in scene coordinates. */
+  sunDirection: Vec3;
+  /** [liveEyeRadiusMeters, solarIlluminanceOverWhite, aerosolOpticalDepth, inverseMsFp16Scale]. */
+  params: readonly [number, number, number, number];
+}
+
+export interface TerrainSurfaceLighting {
+  /** Unit vector in the scene towards the dominant surface light (Sun, or Moon at night). */
+  directDirection: Vec3;
+  /** Direct illuminance on a surface facing the light at sea level, over white, in each band. */
+  directColor: Readonly<Rgb>;
+  /** Diffuse sky radiance on a level surface at sea level (E_sky / π), over white, in each band. */
+  skyColor: Readonly<Rgb>;
+  /** Ground bounce luminance from below at sea level, over white, in each band. */
+  groundColor: Readonly<Rgb>;
+  /** Reciprocal of `sky.surface.albedoScale`, to convert local light factors to irradiance / π for PBR albedo. */
+  localLightScale: number;
+}
+
+/**
  * The light map imagery is shown under, for one scene. Every quantity is
  * already over the luminance the exposure shows as white, and times the
  * reflectance one unit of linear imagery colour stands for, over π: a factor
@@ -19,7 +58,7 @@ export interface TerrainLighting {
   perPoint: boolean;
   /** The Earth's centre in the scene's coordinates, m: a pixel's up is its direction from here. */
   centre: Vec3;
-  /** Unit vectors in the scene towards the Sun and the Moon. */
+  /** Unit vectors in the scene towards the Sun and the Moon at the surface reference. */
   sunDirection: Vec3;
   moonDirection: Vec3;
   /** Multiplies the table for the Sun: its illuminance above the air in each band, over white, × reflectance / π. */
@@ -38,6 +77,10 @@ export interface TerrainLighting {
   table: Float32Array;
   /** The night lights, read from the map `setTerrainNightLightMap` sets; none when null or absent. */
   night?: TerrainNightLighting | null;
+  /** Surface-anchored lighting for lit PBR terrain materials; absent leaves lit PBR on scene lights. */
+  surfaceLit?: TerrainSurfaceLighting | null;
+  /** Finite-segment aerial perspective for terrain; absent or null disables distance haze. */
+  aerial?: TerrainAerialPerspective | null;
 }
 
 /**

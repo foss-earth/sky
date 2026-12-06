@@ -6,9 +6,20 @@ import {
 import { DepthRenderer } from "@babylonjs/core/Rendering/depthRenderer.js";
 import "@babylonjs/core/Rendering/depthRendererSceneComponent.js";
 import { ATMOSPHERE, type Rgb } from "../atmosphere.js";
+import { paniniSourceToOutputNdc } from "@foss-earth/renderer";
+import { paniniDrawnProjection } from "@foss-earth/renderer/babylon";
 import { cleanupAll } from "./cleanup.js";
-import { lensFlareEnergy, lensFlareStops, SUN_LENS, type LensFlareMode, type LensFlareState } from "./lensFlareModel.js";
+import { readRenderTargetPixels } from "./readRenderTargetPixels.js";
+import { ghostApertureIntensity, ghostOffAxisResponse, lensFlareDisplayEnergy, lensFlareStops, SUN_LENS, type LensFlareMode, type LensFlareState } from "./lensFlareModel.js";
 import { DISC_SAMPLES, quadFragmentGlsl, quadFragmentWgsl, quadVertexGlsl, quadVertexWgsl, visibilityGlsl, visibilityWgsl } from "./lensFlareShaders.js";
+
+const solarTangent = Math.tan(ATMOSPHERE.sunAngularRadius);
+const solarChordRadius = 2 * Math.sin(0.5 * ATMOSPHERE.sunAngularRadius);
+const probeRays = DISC_SAMPLES.map(sample => {
+  const x = sample.x * solarTangent, y = sample.y * solarTangent;
+  const scale = 1 / Math.hypot(x, y, 1);
+  return { x: x * scale, y: y * scale, z: scale, byte: sample.index * 4 };
+});
 
 export interface SunLensFlareView {
   mode: Exclude<LensFlareMode, "off">;
@@ -28,15 +39,20 @@ export interface SunLensFlareOptions {
   timers: { set(callback: () => void, delayMs: number): number; clear(id: number): void };
 }
 
+const QUAD_CORNERS = [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const;
+const CLEAR_APERTURE = { xx: 1, xy: 0, yy: 1, energyPerArea: 1 };
+let lensAtlas: { bytes: Uint8Array; means: [number, number] } | undefined;
+
 /** Deterministic, energy-normalized glare/starburst and ghost images, in one atlas. */
-function lensImage(): { bytes: Uint8Array; means: [number, number] } {
+function lensImage(): NonNullable<typeof lensAtlas> {
+  if (lensAtlas) return lensAtlas;
   const n = SUN_LENS.imageSize, bytes = new Uint8Array(n * n * 8);
   const means: [number, number] = [0, 0];
   for (let image = 0; image < 2; image++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
-    const u = 2 * (x + 0.5) / n - 1, v = 2 * (y + 0.5) / n - 1, r = Math.hypot(u, v);
-    const edge = Math.max(0, 1 - r * r) ** 2;
+    const u = 2 * (x + 0.5) / n - 1, v = 2 * (y + 0.5) / n - 1;
     let value: number;
     if (image === 0) {
+      const r = Math.hypot(u, v), edge = Math.max(0, 1 - r * r) ** 2;
       const core = Math.exp(-r * r / (2 * SUN_LENS.coreWidth ** 2));
       const halo = 0.04 / (1 + (r / SUN_LENS.haloWidth) ** 2) ** 1.5;
       let rays = 0;
@@ -47,16 +63,20 @@ function lensImage(): { bytes: Uint8Array; means: [number, number] } {
       }
       value = (core + halo + 0.12 * rays) * edge;
     } else {
-      value = r < 1 ? (0.18 + 0.6 * Math.exp(-(((r - 0.78) / 0.1) ** 2))) * Math.min(1, (1 - r) * 15) : 0;
+      value = ghostApertureIntensity(u, v);
     }
     // Three base-255 digits preserve faint wings without 8-bit contour bands.
     // Decoding is linear, so ordinary bilinear filtering remains correct.
     const encoded = Math.round(Math.min(1, value) * 255 ** 3);
     means[image] += encoded / 255 ** 3 / (n * n);
     const at = (y * n * 2 + image * n + x) * 4;
-    bytes.set([Math.floor(encoded / 255 ** 2), Math.floor(encoded / 255) % 255, encoded % 255, 255], at);
+    bytes[at] = Math.floor(encoded / 255 ** 2);
+    bytes[at + 1] = Math.floor(encoded / 255) % 255;
+    bytes[at + 2] = encoded % 255;
+    bytes[at + 3] = 255;
   }
-  return { bytes, means };
+  lensAtlas = { bytes, means };
+  return lensAtlas;
 }
 
 /**
@@ -84,7 +104,8 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
   // Own the target explicitly, rather than registering a second scene depth renderer.
   target.renderList = [];
   target.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
-  scene.customRenderTargets.push(target);
+  target.renderParticles = false;
+  target.renderSprites = false;
   const maskBytes = new Uint8Array(size * size * 4);
   const mask = RawTexture.CreateRGBATexture(maskBytes, size, size, scene, false, false, Texture.NEAREST_SAMPLINGMODE);
   const visibility = new RenderTargetTexture("sky-flare-visibility", 1, scene, {
@@ -106,7 +127,7 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
   const material = new ShaderMaterial("sky-flare-material", scene, {
     vertexSource: engine.isWebGPU ? quadVertexWgsl : quadVertexGlsl,
     fragmentSource: engine.isWebGPU ? quadFragmentWgsl : quadFragmentGlsl,
-  }, { attributes: ["position", "uv", "color"], uniforms: ["ready"], samplers: ["imageSampler", "visibilitySampler"], shaderLanguage, needAlphaBlending: true });
+  }, { attributes: ["position", "uv", "color"], uniforms: ["ready", "clearVisibility"], samplers: ["imageSampler", "visibilitySampler"], shaderLanguage, needAlphaBlending: true });
   material.setTexture("imageSampler", atlas);
   material.setTexture("visibilitySampler", visibility);
   material.setFloat("ready", 0);
@@ -128,18 +149,28 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
   let generation = 0, reading = false;
   let timer: number | null = null, waitingSince = 0;
   let pending = false, ready = false;
+  let probing = false, maskNeedsUpload = false, maskIsFull = false;
+  const readback = new Uint8Array(4);
   let checkingResources = false;
   const right = new Vector3(), up = new Vector3(), direction = new Vector3();
-  const cameraInverse = new Matrix();
+  const cameraInverse = new Matrix(), viewProjection = new Matrix();
   const positions = new Float32Array(5 * 12), colors = new Float32Array(5 * 12), uvs = new Float32Array(5 * 8);
   const indices: number[] = [];
+  const inset = 0.5 / SUN_LENS.imageSize;
   for (let i = 0; i < 5; i++) {
     const a = i * 4;
     indices.push(a, a + 1, a + 2, a, a + 2, a + 3);
+    const imageIndex = i === 0 ? 0 : 1;
+    // Half-texel inset keeps the two atlas images from bleeding together.
+    QUAD_CORNERS.forEach(([s, t], corner) => {
+      const at = (a + corner) * 2;
+      uvs[at] = (imageIndex + (s > 0 ? 1 - inset : inset)) / 2;
+      uvs[at + 1] = t > 0 ? 1 - inset : inset;
+    });
   }
   mesh.setVerticesData(VertexBuffer.PositionKind, positions, true);
   mesh.setVerticesData(VertexBuffer.ColorKind, colors, true, 3);
-  mesh.setVerticesData(VertexBuffer.UVKind, uvs, true);
+  mesh.setVerticesData(VertexBuffer.UVKind, uvs);
   mesh.setIndices(indices);
 
   function cancelWait(): void {
@@ -156,7 +187,7 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
 
   function resourcesReady(): boolean {
     checkingResources = true;
-    try { return reduce.isReady() && mesh.isReady(true) && target.isReadyForRendering(); }
+    try { return mesh.isReady(true) && (!probing || (reduce.isReady() && target.isReadyForRendering())); }
     finally { checkingResources = false; }
   }
 
@@ -173,11 +204,39 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
     }, delay);
   }
 
-  function occluders(): AbstractMesh[] {
-    const active = scene.activeCamera;
-    return scene.meshes.filter(m => m !== mesh && m.isEnabled() && m.isVisible && m.visibility > 0 && !m.infiniteDistance
-      && !!m.material && !m.material.disableDepthWrite && !m.material.needAlphaBlendingForMesh(m)
-      && (!active || (m.layerMask & active.layerMask) !== 0));
+  function setProbing(enabled: boolean): void {
+    if (probing === enabled) return;
+    probing = enabled;
+    if (enabled) scene.customRenderTargets.push(target);
+    else {
+      const index = scene.customRenderTargets.indexOf(target);
+      if (index >= 0) scene.customRenderTargets.splice(index, 1);
+      target.renderList = [];
+    }
+  }
+
+  function occluders(active: Camera): AbstractMesh[] {
+    return scene.meshes.filter(m => {
+      if (m === mesh || !m.isEnabled() || !m.isVisible || m.visibility <= 0 || m.infiniteDistance
+        || !m.material || m.material.disableDepthWrite || m.material.needAlphaBlendingForMesh(m)
+        || !(m.layerMask & active.layerMask)) return false;
+      // Animated vertices, instances and custom bounds can extend outside a mesh's static box.
+      if (m.skeleton || m.morphTargetManager || m.bakedVertexAnimationManager || m.hasInstances || m.hasThinInstances
+        || m.isAnInstance || m.billboardMode || m.alwaysSelectAsActiveMesh || m.doNotSyncBoundingInfo
+        || (m instanceof Mesh && m.hasLODLevels)) return true;
+      // The scene has not advanced its render ID yet. A moved mesh can still
+      // claim that ID from the previous draw even though its transform changed.
+      m.computeWorldMatrix(!m.isSynchronized());
+      return camera.isInFrustum(m.getBoundingInfo().boundingBox);
+    });
+  }
+
+  function publish(source: LensFlareState["sources"][number], irradiance: Readonly<Rgb>, white: number, count: number): void {
+    const fraction = count / DISC_SAMPLES.length;
+    pending = false;
+    state = { mode: state.mode, status: "ready", settled: true, sources: [{
+      ...source, visibleFraction: fraction, stopsOverWhite: lensFlareStops(irradiance, white, fraction),
+    }] };
   }
 
   function prepare(): void {
@@ -187,108 +246,147 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
     state.mode = view.mode;
     const xr = active && (active.isRigCamera || active.cameraRigMode !== Camera.RIG_MODE_NONE);
     if (!active || xr) {
+      setProbing(false);
       mesh.setEnabled(false); pending = false; cancelWait();
       state = { mode: view.mode, status: xr ? "xr" : "ready", settled: true, sources: [] };
       return;
     }
     const eye = active.globalPosition;
     camera.position.copyFrom(eye);
-    // Stable probe axes: roll/heading of the viewing camera cannot change the quadrature.
-    Vector3.CrossToRef(view.direction, Math.abs(view.direction.y) < 0.9 ? Vector3.UpReadOnly : Vector3.RightReadOnly, right);
-    right.normalize();
-    Vector3.CrossToRef(right, view.direction, up); up.normalize();
-    camera.upVector.copyFrom(up);
-    camera.minZ = active.minZ;
-    camera.maxZ = active.maxZ;
-    // Use the view's near/far, including reverse-depth and backend conventions.
-    const matrix = scene.useRightHandedSystem
-      ? Matrix.PerspectiveFovRH(camera.fov, 1, camera.minZ, camera.maxZ, engine.isNDCHalfZRange, 0, engine.useReverseDepthBuffer)
-      : Matrix.PerspectiveFovLH(camera.fov, 1, camera.minZ, camera.maxZ, engine.isNDCHalfZRange, 0, engine.useReverseDepthBuffer);
-    camera.freezeProjectionMatrix(matrix);
-    camera.setTarget(eye.add(view.direction.scale(10_000)));
-    camera.getViewMatrix(true);
-    const probeView = camera.getViewMatrix();
-    // These are the actual probe image axes for either handedness. Babylon's
-    // WebGPU shader processor already flips render-target Y to match WebGL.
-    probeView.invertToRef(cameraInverse);
-    const rayAt = (x: number, y: number): Vector3 => {
-      const z = scene.useRightHandedSystem ? -1 : 1;
-      Vector3.TransformNormalFromFloatsToRef(x * Math.tan(camera.fov / 2), y * Math.tan(camera.fov / 2), z, cameraInverse, direction);
-      return direction.normalize();
-    };
-    const vp = active.getViewMatrix().multiply(active.getProjectionMatrix());
+    const viewMatrix = active.getViewMatrix();
+    const projectionMatrix = active.getProjectionMatrix();
+    viewMatrix.multiplyToRef(projectionMatrix, viewProjection);
+    const m = viewProjection.m, axis = view.direction;
+    const { x, y, z } = axis;
+    const horizontal = x * m[0] + y * m[4] + z * m[8];
+    const vertical = x * m[1] + y * m[5] + z * m[9];
+    const w = x * m[3] + y * m[7] + z * m[11];
+    const handedness = scene.useRightHandedSystem ? -1 : 1;
+    const v = viewMatrix.m;
+    const front = handedness * (x * v[2] + y * v[6] + z * v[10]) > 0;
+    const sun = { x: horizontal / w, y: vertical / w, front };
+    // Where the picture shows the sun: elsewhere under Panini. The flare is drawn there; the optics follow the true ray.
+    const panini = front ? paniniDrawnProjection(active) : null;
+    const shownAt = panini ? paniniSourceToOutputNdc(sun.x, sun.y, panini) : null;
+    const shown = shownAt ? { x: shownAt[0], y: shownAt[1] } : sun;
     const width = engine.getRenderWidth(), height = engine.getRenderHeight();
     const viewport = active.viewport.toGlobal(width, height);
-    const project = (ray: Vector3): { x: number; y: number; front: boolean } => {
-      const v = Vector3.TransformNormal(ray, active.getViewMatrix());
-      const front = scene.useRightHandedSystem ? v.z < 0 : v.z > 0;
-      const m = vp.m;
-      const w = ray.x * m[3] + ray.y * m[7] + ray.z * m[11];
-      return { x: (ray.x * m[0] + ray.y * m[4] + ray.z * m[8]) / w,
-        y: (ray.x * m[1] + ray.y * m[5] + ray.z * m[9]) / w, front };
-    };
-    const sun = project(view.direction);
-    const pixel = sun.front ? { x: viewport.x + (sun.x + 1) * viewport.width / 2, y: height - viewport.y - (sun.y + 1) * viewport.height / 2 } : null;
-    maskBytes.fill(0);
+    const pixel = sun.front ? { x: viewport.x + (shown.x + 1) * viewport.width / 2, y: height - viewport.y - (shown.y + 1) * viewport.height / 2 } : null;
+    const aboveHorizon = Vector3.Dot(axis, view.up) - view.horizonDot;
+    // Conservative bounds for the whole disc against the four viewport planes.
+    // A unit ray on the disc is at most solarChordRadius away from its center.
+    const horizontalSpan = solarChordRadius * Math.hypot(m[0], m[4], m[8]);
+    const verticalSpan = solarChordRadius * Math.hypot(m[1], m[5], m[9]);
+    const wSpan = solarChordRadius * Math.hypot(m[3], m[7], m[11]);
+    const fullyFramed = front && w - wSpan > 0
+      && Math.abs(horizontal) + horizontalSpan <= w - wSpan
+      && Math.abs(vertical) + verticalSpan <= w - wSpan;
+    const outsideFrame = w + wSpan <= 0
+      || Math.abs(horizontal) - horizontalSpan > w + wSpan
+      || Math.abs(vertical) - verticalSpan > w + wSpan;
+
     let possible = 0;
-    for (const sample of DISC_SAMPLES) {
-      const ray = rayAt(sample.x, sample.y);
-      const p = project(ray);
-      if (Vector3.Dot(ray, view.up) >= view.horizonDot && p.front && Math.abs(p.x) <= 1 && Math.abs(p.y) <= 1) {
-        maskBytes[sample.index * 4] = 255; possible++;
+    if (!outsideFrame && aboveHorizon >= -solarChordRadius) {
+      // Stable probe axes: roll/heading of the viewing camera cannot change the quadrature.
+      Vector3.CrossToRef(axis, Math.abs(axis.y) < 0.9 ? Vector3.UpReadOnly : Vector3.RightReadOnly, right);
+      right.normalize();
+      Vector3.CrossToRef(right, axis, up);
+      up.normalize();
+      camera.upVector.copyFrom(up);
+      // Use the view's near/far, including reverse-depth and backend conventions.
+      camera.minZ = active.minZ;
+      camera.maxZ = active.maxZ;
+      const matrix = scene.useRightHandedSystem
+        ? Matrix.PerspectiveFovRH(camera.fov, 1, camera.minZ, camera.maxZ, engine.isNDCHalfZRange, 0, engine.useReverseDepthBuffer)
+        : Matrix.PerspectiveFovLH(camera.fov, 1, camera.minZ, camera.maxZ, engine.isNDCHalfZRange, 0, engine.useReverseDepthBuffer);
+      camera.freezeProjectionMatrix(matrix);
+      camera.setTarget(eye.add(axis.scale(10_000)));
+      camera.getViewMatrix(true).invertToRef(cameraInverse);
+
+      if (fullyFramed && aboveHorizon >= solarChordRadius) {
+        possible = probeRays.length;
+        if (!maskIsFull) {
+          for (const ray of probeRays) maskBytes[ray.byte] = 255;
+          maskNeedsUpload = maskIsFull = true;
+        }
+      } else {
+        maskIsFull = false;
+        for (const ray of probeRays) {
+          Vector3.TransformNormalFromFloatsToRef(ray.x, ray.y, handedness * ray.z, cameraInverse, direction);
+          const { x: dx, y: dy, z: dz } = direction;
+          const clipW = dx * m[3] + dy * m[7] + dz * m[11];
+          const contributes = Vector3.Dot(direction, view.up) >= view.horizonDot && (fullyFramed || (clipW > 0
+            && Math.abs(dx * m[0] + dy * m[4] + dz * m[8]) <= clipW
+            && Math.abs(dx * m[1] + dy * m[5] + dz * m[9]) <= clipW));
+          const value = contributes ? 255 : 0;
+          if (contributes) possible++;
+          if (maskBytes[ray.byte] !== value) {
+            maskBytes[ray.byte] = value;
+            maskNeedsUpload = true;
+          }
+        }
       }
     }
-    const list = occluders();
     // Every requested frame may change skinning, morphs or vertex data without
     // moving a node. Read that frame's GPU result, rather than trying to infer
     // whether arbitrary host geometry changed from a transform cache.
     if (!pending) waitingSince = options.clock();
     state = { mode: view.mode, status: "pending", settled: false, sources: [{ id: "sun", pixel, visibleFraction: 0, stopsOverWhite: null }] };
     if (!possible) {
+      setProbing(false);
       pending = false; ready = false; mesh.setEnabled(false); cancelWait();
       state = { mode: view.mode, status: "ready", settled: true, sources: [{ id: "sun", pixel, visibleFraction: 0, stopsOverWhite: null }] };
       return;
     }
-    mask.update(maskBytes);
-    target.renderList = list;
-    target.resetRefreshCounter();
+    const list = occluders(active);
+    setProbing(list.length > 0);
+    material.setFloat("clearVisibility", probing ? -1 : possible / DISC_SAMPLES.length);
+    if (probing) {
+      if (maskNeedsUpload) {
+        mask.update(maskBytes);
+        maskNeedsUpload = false;
+      }
+      target.renderList = list;
+      target.resetRefreshCounter();
+    }
     pending = true;
     mesh.setEnabled(true);
-    const energy = lensFlareEnergy(view.illuminance, view.white);
-    const tanY = 1 / active.getProjectionMatrix().m[5], tanX = 1 / active.getProjectionMatrix().m[0];
+    const energy = lensFlareDisplayEnergy(view.illuminance, view.white);
+    const tanY = 1 / projectionMatrix.m[5], tanX = 1 / projectionMatrix.m[0];
+    const drawGhosts = view.mode === "flare";
+    const ghostAperture = ghostOffAxisResponse(sun.x * tanX, sun.y * tanY);
     const quad = (index: number, x: number, y: number, halfAngle: number, share: number, tint: readonly number[], imageIndex: number): void => {
-      const halfY = Math.tan(halfAngle) / tanY, halfX = Math.tan(halfAngle) / tanX;
-      const scale = share / (4 * Math.tan(halfAngle) ** 2 * image.means[imageIndex]);
-      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
-      corners.forEach(([s, t], corner) => {
+      const tangent = Math.tan(halfAngle), halfX = tangent / tanX, halfY = tangent / tanY;
+      const { xx, xy, yy, energyPerArea } = imageIndex === 0 ? CLEAR_APERTURE : ghostAperture;
+      const scale = share * energyPerArea / (4 * tangent ** 2 * image.means[imageIndex]);
+      const red = energy[0] * scale * tint[0], green = energy[1] * scale * tint[1], blue = energy[2] * scale * tint[2];
+      QUAD_CORNERS.forEach(([s, t], corner) => {
         const at = (index * 4 + corner) * 3;
-        positions.set([x + s * halfX, y + t * halfY, 0], at);
-        colors.set(energy.map((e, band) => e * scale * tint[band]), at);
-        // Half-texel inset keeps the two atlas images from bleeding together.
-        uvs.set([(imageIndex + (s > 0 ? 1 - 0.5 / SUN_LENS.imageSize : 0.5 / SUN_LENS.imageSize)) / 2,
-          t > 0 ? 1 - 0.5 / SUN_LENS.imageSize : 0.5 / SUN_LENS.imageSize], (index * 4 + corner) * 2);
+        positions[at] = x + (xx * s + xy * t) * halfX;
+        positions[at + 1] = y + (xy * s + yy * t) * halfY;
+        colors[at] = red; colors[at + 1] = green; colors[at + 2] = blue;
       });
     };
-    quad(0, sun.x, sun.y, SUN_LENS.glareHalfAngle, SUN_LENS.glareShare, [1, 1, 1], 0);
-    SUN_LENS.ghosts.forEach((g, i) => quad(i + 1, sun.x * (1 - g.spacing), sun.y * (1 - g.spacing), g.radius * Math.PI / 180,
-      view!.mode === "flare" ? g.share : 0, g.tint, 1));
+    quad(0, shown.x, shown.y, SUN_LENS.glareHalfAngle, SUN_LENS.glareShare, [1, 1, 1], 0);
+    SUN_LENS.ghosts.forEach((g, i) => quad(i + 1, shown.x * (1 - g.spacing), shown.y * (1 - g.spacing), g.radius * Math.PI / 180,
+      drawGhosts ? g.share : 0, g.tint, 1));
     mesh.updateVerticesData(VertexBuffer.PositionKind, positions, false, false);
     mesh.updateVerticesData(VertexBuffer.ColorKind, colors, false, false);
-    mesh.updateVerticesData(VertexBuffer.UVKind, uvs, false, false);
     ready = resourcesReady();
     material.setFloat("ready", ready ? 1 : 0);
     if (!ready) waitReady();
+    else if (!probing) publish(state.sources[0], view.illuminance, view.white, possible);
   }
 
   target.onAfterUnbindObservable.add(() => {
-    if (disposed || checkingResources || !pending || !view || !ready) return;
+    if (disposed || checkingResources || !probing || !pending || !view || !ready) return;
     // WebGPU has ended the depth render pass here. The one-pixel result is
     // consumed by the screen mesh later in this same frame, without a CPU wait.
     effectRenderer.render(reduce, visibility);
     if (reading) return;
     reading = true;
     const captured = generation, source = state.sources[0], irradiance = [...view.illuminance] as Rgb, white = view.white;
-    const result = visibility.readPixels();
+    const result = readRenderTargetPixels(visibility, readback);
     if (!result) { reading = false; fail("Lens flare visibility readback is unavailable."); return; }
     result.then(pixels => {
       reading = false;
@@ -296,9 +394,7 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
       if (!pixels) { fail("Lens flare visibility readback returned no pixels."); return; }
       const bytes = new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
       if (captured !== generation) { if (pending) options.requestRender(); return; }
-      const fraction = (bytes[0] + 256 * bytes[1]) / DISC_SAMPLES.length;
-      pending = false;
-      state = { mode: view!.mode, status: "ready", settled: true, sources: [{ ...source, visibleFraction: fraction, stopsOverWhite: lensFlareStops(irradiance, white, fraction) }] };
+      publish(source, irradiance, white, bytes[0] + 256 * bytes[1]);
       // The picture already used this visibility. Publishing the readback does
       // not ask for a redundant frame, and a still capture can now proceed.
     }, () => { reading = false; if (!disposed) fail("Lens flare visibility readback failed."); });
