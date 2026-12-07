@@ -21,6 +21,7 @@ export const EXPOSURE_PIPELINES = ["hdr-gpu", "ldr-gpu", "analytical", "legacy"]
 export type ExposurePipeline = (typeof EXPOSURE_PIPELINES)[number];
 
 export const EXPOSURE_PRESET_IDS = [
+  "auto",
   "human-eye",
   "digital-camera",
   "manual-camera",
@@ -59,17 +60,38 @@ export interface ExposurePresetBundle {
   readonly scotopicStrength: number;
 }
 
-/** Named camera/eye presets from Section 6 of the photometric exposure specification. */
+/**
+ * Named camera/eye presets from Section 6 of the photometric exposure specification.
+ *
+ * `adaptUpSec` / `adaptDownSec` are SETTLE times: the seconds a large (10-stop) change takes to finish.
+ * Smaller changes finish sooner (see `stepAdaptation`). `Auto` is the default and tuned for usability;
+ * the physiological lag of a real eye (a bright flash after the dark, slow dark adaptation) is opt-in
+ * as `Human Eye (Realistic)`.
+ */
 export const EXPOSURE_PRESETS: Readonly<Record<NamedExposurePresetId, ExposurePresetBundle>> = {
-  "human-eye": {
-    id: "human-eye",
-    label: "Human Eye",
+  auto: {
+    id: "auto",
+    label: "Auto (Fast)",
     mode: "metered",
     toneOperator: "naka-rushton",
     meterPattern: "fovea",
     adaptation: 0.75,
-    adaptUpSec: 0.35,
-    adaptDownSec: 1.8,
+    adaptUpSec: 0.3,
+    adaptDownSec: 0.5,
+    meterRange: { min: 0.5, max: 16.5 },
+    highlightHeadroom: 3.8,
+    nakaExponent: 0.85,
+    scotopicStrength: 0.35,
+  },
+  "human-eye": {
+    id: "human-eye",
+    label: "Human Eye (Realistic)",
+    mode: "metered",
+    toneOperator: "naka-rushton",
+    meterPattern: "fovea",
+    adaptation: 0.75,
+    adaptUpSec: 1.2,
+    adaptDownSec: 5.0,
     meterRange: { min: 0.5, max: 16.5 },
     highlightHeadroom: 3.8,
     nakaExponent: 0.85,
@@ -82,8 +104,8 @@ export const EXPOSURE_PRESETS: Readonly<Record<NamedExposurePresetId, ExposurePr
     toneOperator: "agx",
     meterPattern: "matrix",
     adaptation: 1.0,
-    adaptUpSec: 0.25,
-    adaptDownSec: 0.35,
+    adaptUpSec: 0.2,
+    adaptDownSec: 0.3,
     meterRange: { min: -2.0, max: 17.0 },
     highlightHeadroom: 2.8,
     nakaExponent: 0.85,
@@ -110,7 +132,7 @@ export const EXPOSURE_PRESETS: Readonly<Record<NamedExposurePresetId, ExposurePr
     toneOperator: "pbr-neutral",
     meterPattern: "matrix",
     adaptation: 0.75,
-    adaptUpSec: 0.2,
+    adaptUpSec: 0.25,
     adaptDownSec: 0.4,
     meterRange: { min: 1.0, max: 16.0 },
     highlightHeadroom: 3.2,
@@ -174,11 +196,17 @@ export function matchExposurePreset(input: ExposurePresetMatchInput): ExposurePr
 // ─── Shared photometric constants ──────────────────────────────────────
 
 /** Total histogram bins (bin 0 = space-floor/underflow, bins 1..62 = [-10, +10] EV, bin 63 = overflow). */
-export const EXPOSURE_HISTOGRAM_BINS = 64;
+export const EXPOSURE_HISTOGRAM_BINS = 256;
 /** Number of interior log2 bins spanning [HISTOGRAM_MIN_REL_EV, HISTOGRAM_MAX_REL_EV]. */
 export const HISTOGRAM_INTERIOR_BINS = EXPOSURE_HISTOGRAM_BINS - 2;
-export const HISTOGRAM_MIN_REL_EV = -10.0;
-export const HISTOGRAM_MAX_REL_EV = 10.0;
+/**
+ * The window is asymmetric on purpose. A frame is rendered at `evBase`, and an ISO 2720 reading is
+ * `log2(L_rel) + 3 + log2(white / 2^evBase)`, so [-26, +16] relative stops (254 interior bins at
+ * 0.165 EV/bin) let a single reading see ~22.7 EV darker (starlight night from noon) and ~19.3 EV
+ * brighter (sunlit limb from EV -2 night) in one measurement with zero clamping or rebase chains.
+ */
+export const HISTOGRAM_MIN_REL_EV = -26.0;
+export const HISTOGRAM_MAX_REL_EV = 16.0;
 export const HISTOGRAM_BIN_WIDTH_EV = (HISTOGRAM_MAX_REL_EV - HISTOGRAM_MIN_REL_EV) / HISTOGRAM_INTERIOR_BINS;
 
 /** Luminance below which pixels are treated as empty space / airglow floor, cd/m². */
@@ -337,34 +365,38 @@ export function evaluateHistogramMeter(
   const activeThreshold = config.activeShareThreshold ?? ACTIVE_SHARE_THRESHOLD;
   const logWhite = Math.log2(whiteLuminanceForEv100(frameEvBase));
   const logSpaceFloor = Math.log2(Math.max(spaceFloor, 1e-12));
+  const lastBin = EXPOSURE_HISTOGRAM_BINS - 1;
+  const logMin = logWhite + HISTOGRAM_MIN_REL_EV;
+  const logMax = logWhite + HISTOGRAM_MAX_REL_EV;
+  const subFloorLog = logMin < logSpaceFloor ? logMin : logSpaceFloor;
+  const binW = HISTOGRAM_BIN_WIDTH_EV;
 
   let totalWeight = 0;
   let activeWeight = 0;
-  const binActive = new Uint8Array(EXPOSURE_HISTOGRAM_BINS);
-  const binLogLow = new Float64Array(EXPOSURE_HISTOGRAM_BINS);
-  const binLogHigh = new Float64Array(EXPOSURE_HISTOGRAM_BINS);
+  let firstActiveBin = EXPOSURE_HISTOGRAM_BINS;
 
-  for (let b = 0; b < EXPOSURE_HISTOGRAM_BINS; b++) {
-    const w = Math.max(0, Number(bins[b]) || 0);
-    totalWeight += w;
-    if (b === 0) {
-      // Bin 0 is the space-floor / underflow bucket.
-      const subFloorLog = Math.min(logWhite + HISTOGRAM_MIN_REL_EV, logSpaceFloor);
-      binLogLow[0] = subFloorLog;
-      binLogHigh[0] = subFloorLog;
-      binActive[0] = 0;
-      continue;
-    }
-    const [relLow, relHigh] = binBoundsRelEv(b);
+  const w0Raw = bins[0];
+  if (w0Raw > 0) totalWeight += w0Raw;
+
+  for (let b = 1; b < lastBin; b++) {
+    const wRaw = bins[b];
+    const w = wRaw > 0 ? wRaw : 0;
+    const relLow = HISTOGRAM_MIN_REL_EV + (b - 1) * binW;
     const logLow = logWhite + relLow;
-    const logHigh = logWhite + relHigh;
-    binLogLow[b] = logLow;
-    binLogHigh[b] = logHigh;
-    const centerLog = 0.5 * (logLow + logHigh);
-    if (centerLog >= logSpaceFloor) {
-      binActive[b] = 1;
+    const logHigh = logWhite + (relLow + binW);
+    if (0.5 * (logLow + logHigh) >= logSpaceFloor) {
+      if (b < firstActiveBin) firstActiveBin = b;
       activeWeight += w;
     }
+    totalWeight += w;
+  }
+
+  const wLastRaw = bins[lastBin];
+  const wLast = wLastRaw > 0 ? wLastRaw : 0;
+  totalWeight += wLast;
+  if (logMax >= logSpaceFloor) {
+    if (lastBin < firstActiveBin) firstActiveBin = lastBin;
+    activeWeight += wLast;
   }
 
   if (!(totalWeight > 0)) {
@@ -389,24 +421,37 @@ export function evaluateHistogramMeter(
   let cumulative = 0;
   let keySum = 0;
   let keyWeight = 0;
-  let logLHi = binLogLow[EXPOSURE_HISTOGRAM_BINS - 1];
+  let logLHi = logMax;
   let foundP92 = false;
 
-  for (let b = 0; b < EXPOSURE_HISTOGRAM_BINS; b++) {
-    if (useActiveOnly && !binActive[b]) continue;
-    const w = Math.max(0, Number(bins[b]) || 0);
-    if (!(w > 0)) continue;
+  const startBin = useActiveOnly ? firstActiveBin : 0;
+  for (let b = startBin; b < EXPOSURE_HISTOGRAM_BINS; b++) {
+    const wRaw = bins[b];
+    if (!(wRaw > 0)) continue;
+    const w = wRaw;
     const next = cumulative + w;
-    const logLow = binLogLow[b];
-    const logHigh = binLogHigh[b];
+    let logLow: number;
+    let logSpan: number;
+    if (b === 0) {
+      logLow = subFloorLog;
+      logSpan = 0;
+    } else if (b === lastBin) {
+      logLow = logMax;
+      logSpan = 0;
+    } else {
+      const relLow = HISTOGRAM_MIN_REL_EV + (b - 1) * binW;
+      logLow = logWhite + relLow;
+      logSpan = (logWhite + (relLow + binW)) - logLow;
+    }
 
     // Overlap with [lowCut, highCut]
-    const overlapStart = Math.max(cumulative, lowCut);
-    const overlapEnd = Math.min(next, highCut);
+    const overlapStart = cumulative > lowCut ? cumulative : lowCut;
+    const overlapEnd = next < highCut ? next : highCut;
     if (overlapEnd > overlapStart) {
-      const f0 = (overlapStart - cumulative) / w;
-      const f1 = (overlapEnd - cumulative) / w;
-      const midLog = logLow + 0.5 * (f0 + f1) * (logHigh - logLow);
+      const invW = 1 / w;
+      const f0 = (overlapStart - cumulative) * invW;
+      const f1 = (overlapEnd - cumulative) * invW;
+      const midLog = logLow + 0.5 * (f0 + f1) * logSpan;
       const sliceW = overlapEnd - overlapStart;
       keySum += midLog * sliceW;
       keyWeight += sliceW;
@@ -414,8 +459,9 @@ export function evaluateHistogramMeter(
 
     // Smooth 92nd percentile
     if (!foundP92 && next >= p92Cut) {
-      const f = Math.min(1, Math.max(0, (p92Cut - cumulative) / w));
-      logLHi = logLow + f * (logHigh - logLow);
+      const rawF = (p92Cut - cumulative) / w;
+      const f = rawF < 0 ? 0 : rawF > 1 ? 1 : rawF;
+      logLHi = logLow + f * logSpan;
       foundP92 = true;
     }
 
@@ -488,14 +534,59 @@ export interface AdaptationState {
   evBase: number;
   evDisplay: number;
   evTarget: number;
+  /** Current display adaptation rate in EV/s (critically-damped continuity across histogram ticks). */
+  evVelocity?: number;
   settled: boolean;
+}
+
+/** The size of the change, in stops, that a settle time describes. */
+export const ADAPT_REFERENCE_SWING_EV = 10;
+/** The change, in stops, below which adaptation finishes at a steady linear tail speed. */
+export const ADAPT_LINEAR_FLOOR_EV = 0.25;
+
+/** Solves `(1 + u) * exp(-u) = ratio` for `u > 0` (exact critically-damped step decay). */
+function solveCriticallyDampedU(ratio: number): number {
+  const target = Math.min(0.999999, Math.max(1e-9, ratio));
+  let u = Math.max(0.5, -Math.log(target));
+  for (let i = 0; i < 20; i++) {
+    const e = Math.exp(-u);
+    const f = (1 + u) * e - target;
+    const df = -u * e;
+    u = Math.max(1e-6, u - f / df);
+  }
+  return u;
+}
+
+const ADAPT_CRIT_FLOOR_U = solveCriticallyDampedU(ADAPT_LINEAR_FLOOR_EV / ADAPT_REFERENCE_SWING_EV);
+const ADAPT_CRIT_TAIL_U = (1 + ADAPT_CRIT_FLOOR_U) / ADAPT_CRIT_FLOOR_U;
+const ADAPT_CRIT_SPEED_FACTOR = ADAPT_CRIT_FLOOR_U / (1 + ADAPT_CRIT_FLOOR_U);
+/** Dimensionless `omega * settleSec` for a 10-stop critically-damped step + continuous linear tail. */
+export const ADAPT_SETTLE_PER_TAU = ADAPT_CRIT_FLOOR_U + ADAPT_CRIT_TAIL_U;
+
+/** The time constant `1 / omega` that makes a full 10-stop change take `settleSec` to finish. */
+export function adaptationTauForSettle(settleSec: number): number {
+  return Math.max(0, settleSec) / ADAPT_SETTLE_PER_TAU;
+}
+
+/** Seconds a change of `swingEv` stops takes to finish at a given settle time (the model's own prediction). */
+export function adaptationSecondsForSwing(swingEv: number, settleSec: number): number {
+  const tau = adaptationTauForSettle(settleSec);
+  const swing = Math.abs(swingEv);
+  if (tau <= 0 || swing <= 0) return 0;
+  const omega = 1 / tau;
+  const vFloor = omega * ADAPT_LINEAR_FLOOR_EV * ADAPT_CRIT_SPEED_FACTOR;
+  if (swing <= ADAPT_LINEAR_FLOOR_EV) return swing / vFloor;
+  const u = solveCriticallyDampedU(ADAPT_LINEAR_FLOOR_EV / swing);
+  return (u + ADAPT_CRIT_TAIL_U) / omega;
 }
 
 export interface AdaptationStepInput {
   evTarget: number;
   dtSec: number;
-  tauUpSec: number;
-  tauDownSec: number;
+  /** Seconds a 10-stop brightening takes to finish (0 snaps). */
+  settleUpSec: number;
+  /** Seconds a 10-stop darkening takes to finish (0 snaps). */
+  settleDownSec: number;
   instantSnap?: boolean;
   /** When true (e.g. analytical mode with no PostProcess 0), keep `evBase === evDisplay` every frame. */
   syncBaseImmediate?: boolean;
@@ -515,14 +606,18 @@ export function createAdaptationState(initialEv100: number = EV_REF): Adaptation
     evBase: initialEv100,
     evDisplay: initialEv100,
     evTarget: initialEv100,
+    evVelocity: 0,
     settled: true,
   };
 }
 
 /**
- * Advances the asymmetric temporal adaptation controller by `dtSec` (Stage 4).
- * Snaps immediately on first frame, teleport, or zero time constant; settles
- * inside the 0.03 EV deadband so idle rendering stops cleanly (0% idle GPU).
+ * Advances the asymmetric critically-damped temporal adaptation controller by `dtSec` (Stage 4).
+ *
+ * Uses the exact closed-form critically-damped spring with a zero-overshoot velocity brake
+ * (when the target flips behind the current travel direction) and a C1-continuous linear tail
+ * below `ADAPT_LINEAR_FLOOR_EV` so every transition finishes in finite time with zero overshoot,
+ * zero oscillation, and smooth velocity across discrete 15 Hz histogram updates.
  */
 export function stepAdaptation(
   prev: AdaptationState,
@@ -539,6 +634,7 @@ export function stepAdaptation(
         evBase: evTarget,
         evDisplay: evTarget,
         evTarget,
+        evVelocity: 0,
         settled: true,
       },
       rebased: true,
@@ -546,20 +642,50 @@ export function stepAdaptation(
   }
 
   const delta = evTarget - prev.evDisplay;
-  const tau = delta > 0 ? Math.max(0, input.tauUpSec) : Math.max(0, input.tauDownSec);
+  const settleSec = delta > 0 ? input.settleUpSec : input.settleDownSec;
+  const tau = adaptationTauForSettle(settleSec);
 
   let evDisplay: number;
+  let evVelocity: number;
   let settled: boolean;
 
   if (tau <= 0 || Math.abs(delta) < deadband) {
     evDisplay = evTarget;
+    evVelocity = 0;
     settled = true;
   } else {
     const dt = Math.max(0, input.dtSec);
-    const decay = Math.exp(-dt / tau);
-    evDisplay = evTarget + (prev.evDisplay - evTarget) * decay;
+    const mag = Math.abs(delta);
+    const omega = 1 / tau;
+    const vFloor = omega * ADAPT_LINEAR_FLOOR_EV * ADAPT_CRIT_SPEED_FACTOR;
+    // Brake velocity to zero if the target flipped behind our travel direction (guarantees zero overshoot).
+    const prevVel = prev.evVelocity ?? 0;
+    const v0 = prevVel * delta < 0 ? 0 : prevVel;
+    const e0 = prev.evDisplay - evTarget;
+    const k = Math.exp(-omega * dt);
+    const c = v0 + omega * e0;
+    const eNew = (e0 + c * dt) * k;
+    const vNew = (v0 - omega * c * dt) * k;
+    const stepLin = vFloor * dt;
+
+    if (mag <= ADAPT_LINEAR_FLOOR_EV) {
+      const move = Math.min(mag, stepLin);
+      evDisplay = prev.evDisplay + Math.sign(delta) * move;
+      evVelocity = Math.sign(delta) * vFloor;
+    } else {
+      // Clamp to target in case extreme initial velocity would cross it.
+      if (eNew * e0 <= 0) {
+        evDisplay = evTarget;
+        evVelocity = 0;
+      } else {
+        evDisplay = evTarget + eNew;
+        evVelocity = vNew;
+      }
+    }
+
     if (Math.abs(evTarget - evDisplay) < deadband) {
       evDisplay = evTarget;
+      evVelocity = 0;
       settled = true;
     } else {
       settled = false;
@@ -570,7 +696,7 @@ export function stepAdaptation(
   const shouldRebase =
     Boolean(input.syncBaseImmediate) ||
     baseDrift > rebaseThreshold ||
-    (settled && baseDrift > 1e-4);
+    (!prev.settled && settled && baseDrift > 1e-4);
 
   const evBase = shouldRebase ? evDisplay : prev.evBase;
 
@@ -580,6 +706,7 @@ export function stepAdaptation(
       evBase,
       evDisplay,
       evTarget,
+      evVelocity,
       settled,
     },
     rebased: shouldRebase,
@@ -748,7 +875,7 @@ export function evaluateAnalyticalFrustumPrior(
     }
   }
 
-  // Pick a frameEvBase so the brightest ray sits around +2 EV inside the [-10, +10] EV histogram window.
+  // Pick a frameEvBase so the brightest ray sits around +2 EV inside the histogram window.
   const frameEvBase =
     maxLum > 0
       ? Math.min(22, Math.max(-14, ev100ForWhiteLuminance(maxLum) - 2))

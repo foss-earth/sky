@@ -87,6 +87,21 @@ export const NIGHT_RADIANCE_UNITS = 1000;
 /** Radiance by grey in `NIGHT_RADIANCE_UNITS`; 0 for a grey that is no bin's. */
 const UNITS_BY_GREY: Uint16Array = Uint16Array.from(RADIANCE_BY_GREY, value => (Number.isNaN(value) ? 0 : Math.round(value * NIGHT_RADIANCE_UNITS)));
 
+/** Pre-packed 32-bit RGBA texel for each grey value, in native endianness. */
+const PACKED_TEXEL_BY_GREY: Uint32Array = (() => {
+  const packed = new Uint32Array(256);
+  const bytes = new Uint8Array(packed.buffer);
+  for (let grey = 0; grey < 256; grey++) {
+    const units = UNITS_BY_GREY[grey];
+    const at = grey * 4;
+    bytes[at] = units >> 8;
+    bytes[at + 1] = units & 0xff;
+    bytes[at + 2] = 0;
+    bytes[at + 3] = 255;
+  }
+  return packed;
+})();
+
 /**
  * A decoded tile's pixels, RGBA, as greys of the colour map: 0 where the
  * pixel is transparent, not grey or no bin's grey, which is no data. Returns
@@ -94,11 +109,17 @@ const UNITS_BY_GREY: Uint16Array = Uint16Array.from(RADIANCE_BY_GREY, value => (
  */
 export function nightGreysFromPixels(rgba: ArrayLike<number>, out: Uint8Array): number {
   let data = 0;
-  for (let pixel = 0; pixel < out.length; pixel++) {
-    const r = rgba[pixel * 4], g = rgba[pixel * 4 + 1], b = rgba[pixel * 4 + 2], a = rgba[pixel * 4 + 3];
-    const grey = a >= 128 && r === g && g === b && UNITS_BY_GREY[g] > 0 ? g : 0;
-    out[pixel] = grey;
-    if (grey) data++;
+  const n = out.length;
+  for (let pixel = 0, p = 0; pixel < n; pixel++, p += 4) {
+    if (rgba[p + 3] >= 128) {
+      const g = rgba[p + 1];
+      if (g === rgba[p] && g === rgba[p + 2] && UNITS_BY_GREY[g] > 0) {
+        out[pixel] = g;
+        data++;
+        continue;
+      }
+    }
+    out[pixel] = 0;
   }
   return data;
 }
@@ -109,12 +130,20 @@ export function nightGreysFromPixels(rgba: ArrayLike<number>, out: Uint8Array): 
  * that filtering the two filters the radiance. No data is zero radiance.
  */
 export function nightTexels(greys: Uint8Array, out: Uint8Array): Uint8Array {
-  for (let pixel = 0; pixel < greys.length; pixel++) {
+  const n = greys.length;
+  if ((out.byteOffset & 3) === 0 && out.length >= n * 4) {
+    const out32 = new Uint32Array(out.buffer, out.byteOffset, n);
+    for (let pixel = 0; pixel < n; pixel++) {
+      out32[pixel] = PACKED_TEXEL_BY_GREY[greys[pixel]];
+    }
+    return out;
+  }
+  for (let pixel = 0, p = 0; pixel < n; pixel++, p += 4) {
     const units = UNITS_BY_GREY[greys[pixel]];
-    out[pixel * 4] = units >> 8;
-    out[pixel * 4 + 1] = units & 0xff;
-    out[pixel * 4 + 2] = 0;
-    out[pixel * 4 + 3] = 255;
+    out[p] = units >> 8;
+    out[p + 1] = units & 0xff;
+    out[p + 2] = 0;
+    out[p + 3] = 255;
   }
   return out;
 }
@@ -353,6 +382,7 @@ export function distanceToTileMeters(latDeg: number, lonDeg: number, tile: Night
 
 /** Points across a tile on which the Sun's height is looked at: a grid this many a side. */
 const SUN_SAMPLES_ACROSS = 5;
+const _sunLonTerms = new Float64Array(SUN_SAMPLES_ACROSS);
 
 /**
  * The Sun's least height over a tile, degrees: the lowest of a grid of its
@@ -368,13 +398,21 @@ export function leastSunElevationDeg(tile: NightTile, sun: readonly [number, num
   const antiLat = Math.asin(Math.max(-1, Math.min(1, -sun[2]))) / DEG;
   const antiLon = Math.atan2(-sun[1], -sun[0]) / DEG;
   if (antiLat <= north && antiLat >= south && ((((antiLon - west) % 360) + 360) % 360) <= width) return -90;
+  const sx = sun[0], sy = sun[1], sz = sun[2];
+  const step = SUN_SAMPLES_ACROSS - 1;
+  const lonTerms = _sunLonTerms;
+  for (let j = 0; j < SUN_SAMPLES_ACROSS; j++) {
+    const lon = (west + (width * j) / step) * DEG;
+    lonTerms[j] = Math.cos(lon) * sx + Math.sin(lon) * sy;
+  }
   let least = 1;
   for (let i = 0; i < SUN_SAMPLES_ACROSS; i++) {
-    const lat = (south + ((north - south) * i) / (SUN_SAMPLES_ACROSS - 1)) * DEG;
+    const lat = (south + ((north - south) * i) / step) * DEG;
+    const cosLat = Math.cos(lat);
+    const sinLatSz = Math.sin(lat) * sz;
     for (let j = 0; j < SUN_SAMPLES_ACROSS; j++) {
-      const lon = (west + (width * j) / (SUN_SAMPLES_ACROSS - 1)) * DEG;
-      const sine = Math.cos(lat) * Math.cos(lon) * sun[0] + Math.cos(lat) * Math.sin(lon) * sun[1] + Math.sin(lat) * sun[2];
-      least = Math.min(least, sine);
+      const sine = cosLat * lonTerms[j] + sinLatSz;
+      if (sine < least) least = sine;
     }
   }
   return Math.asin(least) / DEG;

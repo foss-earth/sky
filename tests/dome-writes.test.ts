@@ -48,7 +48,21 @@ function night(catalogue: StarCatalogue, evaluator: SkyEvaluator | undefined, se
     dome: () => buffers().map(buffer => sent.get(buffer)),
     uploads: () => buffers().map(buffer => counts.get(buffer) ?? 0),
     sun: () => (scene.getLightByName("sky-sun") as DirectionalLight).direction.asArray(),
-    stars: () => (scene.getMeshByName("sky-stars") as Mesh).getVerticesData(VertexBuffer.PositionKind)!.slice(),
+    stars: () => {
+      const mesh = scene.getMeshByName("sky-stars") as Mesh;
+      const worldMat = mesh.computeWorldMatrix(true);
+      const local = mesh.getVerticesData(VertexBuffer.PositionKind)!;
+      const sample = new Float32Array(12);
+      for (let i = 0; i < 12; i += 3) {
+        const v = Vector3.TransformCoordinates(new Vector3(local[i], local[i + 1], local[i + 2]), worldMat);
+        sample[i] = v.x; sample[i + 1] = v.y; sample[i + 2] = v.z;
+      }
+      return sample;
+    },
+    starUploads: () => {
+      const mesh = scene.getMeshByName("sky-stars") as Mesh;
+      return [VertexBuffer.PositionKind, VertexBuffer.ColorKind].map(kind => counts.get(mesh.getVertexBuffer(kind)!.getBuffer()) ?? 0);
+    },
   };
 }
 
@@ -59,8 +73,9 @@ describe("The sky dome's vertices", () => {
       const flight = night(catalogue, worker ? inProcess() : undefined);
       await flight.frames(8);
       const first = flight.uploads();
+      const firstStars = flight.starUploads();
       expect(first.every(count => count > 0)).toBe(true);
-      // A moving floating origin turns the world each frame: the stars and the lights follow it, and the dome's vertices stay.
+      // A moving floating origin turns the world each frame: the stars and the lights follow it via GPU transform, and neither dome nor star vertices re-upload.
       for (let frame = 1; frame <= 5; frame++) {
         const sun = flight.sun(), stars = flight.stars();
         flight.turn(0.002 * frame); await flight.frames(1);
@@ -68,11 +83,15 @@ describe("The sky dome's vertices", () => {
         expect(flight.stars()).not.toEqual(stars);
       }
       expect(flight.uploads()).toEqual(first);
-      // A new evaluation at the same exposure, then a new exposure of the same evaluation: each sends what a new sky would.
-      for (const [change, settled] of [[{ "sky.time.utcHours": 0.5 }, 3], [{ "sky.exposure.ev100": -7 }, 1]] as const) {
+      expect(flight.starUploads()).toEqual(firstStars);
+      // A new evaluation at the same exposure sends positions + colours; a new exposure of the same evaluation sends colours only.
+      for (const [change, settled, expectedDelta] of [
+        [{ "sky.time.utcHours": 0.5 }, 3, [1, 1]],
+        [{ "sky.exposure.ev100": -7 }, 1, [0, 1]],
+      ] as const) {
         const before = flight.uploads();
         flight.settings.setMany(change); await flight.frames(settled);
-        expect(flight.uploads().every((count, index) => count === before[index] + 1)).toBe(true);
+        expect(flight.uploads()).toEqual([before[0] + expectedDelta[0], before[1] + expectedDelta[1]]);
         const fresh = night(catalogue, worker ? inProcess() : undefined, { "sky.time.utcHours": 0.5, ...change });
         fresh.turn(0.01); await fresh.frames(8);
         expect(flight.dome()).toEqual(fresh.dome());

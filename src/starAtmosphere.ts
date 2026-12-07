@@ -95,15 +95,24 @@ export function createStarColorEvaluationState() {
       const { directions, lux, tints } = retained, m = request.toEcef, up = illumination.observer.up;
       const altitude = Math.max(0, illumination.observer.altitudeMeters), toValue = starColorToValue(illumination, request.presentation);
       const rgb = new Float32Array(directions.length), sample: Rgb = [0, 0, 0];
+      const invGamma = 1 / DISPLAY_GAMMA;
+      const up0 = up[0], up1 = up[1], up2 = up[2];
+      const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7], m8 = m[8];
       let brightest = 0;
-      for (let at = 0; at < directions.length; at += 3) {
+      for (let at = 0, star = 0; at < directions.length; at += 3, star++) {
         const sx = directions[at], sy = directions[at + 1], sz = directions[at + 2];
-        const x = m[0] * sx + m[1] * sy + m[2] * sz, y = m[3] * sx + m[4] * sy + m[5] * sz, z = m[6] * sx + m[7] * sy + m[8] * sz;
-        atmosphere.sunTransmittance(altitude, x * up[0] + y * up[1] + z * up[2], sample);
-        const light = lux[at / 3] * toValue;
-        const v0 = light * tints[at] * sample[0], v1 = light * tints[at + 1] * sample[1], v2 = light * tints[at + 2] * sample[2];
-        brightest = Math.max(brightest, v0, v1, v2);
-        rgb[at] = v0 ** (1 / DISPLAY_GAMMA); rgb[at + 1] = v1 ** (1 / DISPLAY_GAMMA); rgb[at + 2] = v2 ** (1 / DISPLAY_GAMMA);
+        const x = m0 * sx + m1 * sy + m2 * sz, y = m3 * sx + m4 * sy + m5 * sz, z = m6 * sx + m7 * sy + m8 * sz;
+        atmosphere.sunTransmittance(altitude, x * up0 + y * up1 + z * up2, sample);
+        const t0 = sample[0], t1 = sample[1], t2 = sample[2];
+        if (t0 === 0 && t1 === 0 && t2 === 0) continue;
+        const light = lux[star] * toValue;
+        const v0 = light * tints[at] * t0, v1 = light * tints[at + 1] * t1, v2 = light * tints[at + 2] * t2;
+        if (v0 > brightest) brightest = v0;
+        if (v1 > brightest) brightest = v1;
+        if (v2 > brightest) brightest = v2;
+        rgb[at] = v0 > 0 ? v0 ** invGamma : 0;
+        rgb[at + 1] = v1 > 0 ? v1 ** invGamma : 0;
+        rgb[at + 2] = v2 > 0 ? v2 ** invGamma : 0;
       }
       // Drawing computes the original matrix products synchronously; only colors cross the worker boundary.
       return { generation: request.generation, ecef: new Float64Array(0), transmittance: new Float64Array(0), colors: { rgb, toValue, brightest } };
@@ -121,13 +130,15 @@ export function evaluateStarAtmosphere(request: StarAtmosphereRequest, observer:
   const transmittance = new Float64Array(directions.length);
   const sample: Rgb = [0, 0, 0];
   const altitude = Math.max(0, observer.altitudeMeters), up = observer.up;
+  const up0 = up[0], up1 = up[1], up2 = up[2];
+  const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7], m8 = m[8];
   for (let at = 0; at < directions.length; at += 3) {
     const sx = directions[at], sy = directions[at + 1], sz = directions[at + 2];
-    const x = m[0] * sx + m[1] * sy + m[2] * sz;
-    const y = m[3] * sx + m[4] * sy + m[5] * sz;
-    const z = m[6] * sx + m[7] * sy + m[8] * sz;
+    const x = m0 * sx + m1 * sy + m2 * sz;
+    const y = m3 * sx + m4 * sy + m5 * sz;
+    const z = m6 * sx + m7 * sy + m8 * sz;
     ecef[at] = x; ecef[at + 1] = y; ecef[at + 2] = z;
-    atmosphere.sunTransmittance(altitude, x * up[0] + y * up[1] + z * up[2], sample);
+    atmosphere.sunTransmittance(altitude, x * up0 + y * up1 + z * up2, sample);
     transmittance[at] = sample[0]; transmittance[at + 1] = sample[1]; transmittance[at + 2] = sample[2];
   }
   return { ecef, transmittance };

@@ -1,4 +1,12 @@
 import { Effect, ShaderStore } from "@babylonjs/core";
+import {
+  EXPOSURE_HISTOGRAM_BINS,
+  HISTOGRAM_INTERIOR_BINS,
+  HISTOGRAM_MAX_REL_EV,
+  HISTOGRAM_MIN_REL_EV,
+} from "../exposure/exposureModel.js";
+
+const WGSL_F32 = (value: number): string => (Number.isInteger(value) ? `${value}.0` : String(value));
 
 /**
  * WGSL compute histogram (Stage 2) and WGSL/GLSL tone-mapping PostProcess (Stage 5)
@@ -15,8 +23,9 @@ const EXPOSURE_TONEMAP_PIXEL_KEY = `${EXPOSURE_TONEMAP_SHADER_NAME}PixelShader`;
  * constant O(1) GPU cost independent of display resolution.
  *
  * Bin 0 collects space-floor / underflow taps (L_abs < 0.001 cd/m²).
- * Bins 1..62 span log2(L_rel) in [-10, +10] EV (0.3226 EV/bin).
- * Bin 63 collects overflow taps (L_rel >= 2^+10).
+ * Bins 1..254 span log2(L_rel) in [-26, +16] EV (0.165 EV/bin).
+ * Bin 255 collects overflow taps (L_rel >= 2^+16).
+ * The constants come from `exposureModel.ts` so shader and evaluator can never disagree.
  */
 export const EXPOSURE_HISTOGRAM_WGSL = /* wgsl */ `
 struct HistogramParams {
@@ -25,16 +34,16 @@ struct HistogramParams {
   spaceFloorRel: f32,
   ldrSigma: f32,
   ldrInvN: f32,
-  _pad0: f32,
-  _pad1: f32,
+  lampBoost: f32,
+  invLampBoost: f32,
   _pad2: f32,
 };
 
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> globalBins: array<atomic<u32>, 64>;
+@group(0) @binding(1) var<storage, read_write> globalBins: array<atomic<u32>, ${EXPOSURE_HISTOGRAM_BINS}>;
 @group(0) @binding(2) var<uniform> params: HistogramParams;
 
-var<workgroup> localBins: array<atomic<u32>, 64>;
+var<workgroup> localBins: array<atomic<u32>, ${EXPOSURE_HISTOGRAM_BINS}>;
 
 fn spatialWeight(pattern: u32, r2: f32) -> u32 {
   if (pattern == 0u) {
@@ -59,45 +68,51 @@ fn main(
   @builtin(local_invocation_id) lid: vec3u,
 ) {
   let localIdx = lid.y * 16u + lid.x;
-  if (localIdx < 64u) {
+  if (localIdx < ${EXPOSURE_HISTOGRAM_BINS}u) {
     atomicStore(&localBins[localIdx], 0u);
   }
   workgroupBarrier();
 
   let dims = textureDimensions(srcTex, 0);
   if (dims.x > 0u && dims.y > 0u && gid.x < 64u && gid.y < 64u) {
-    let uv = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5)) / 64.0;
-    let coord = min(vec2u(uv * vec2f(dims)), dims - vec2u(1u));
-    let tex = textureLoad(srcTex, vec2i(coord), 0);
+    let uv = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5)) * (1.0 / 64.0);
+    let ndc = uv * 2.0 - vec2f(1.0);
+    let r2 = dot(ndc, ndc);
+    let weight = spatialWeight(params.pattern, r2);
 
-    // Depth-occluded virtual object bypass (sentinel alpha = 0.0).
-    if (tex.a >= 0.5) {
-      var rgbLin: vec3f;
-      if (params.decodeMode == 1u) {
-        // ldr-gpu (Path 1B-ldr): decode sRGB and invert Naka-Rushton.
-        let y = pow(clamp(tex.rgb, vec3f(0.0), vec3f(1.0)), vec3f(2.2));
-        rgbLin = params.ldrSigma * pow(y / max(vec3f(1.0) - y, vec3f(0.004)), vec3f(params.ldrInvN));
-      } else {
-        // hdr-gpu (Path 1A): unclipped pow(2.2) linear recovery from rgba16float.
-        rgbLin = pow(max(tex.rgb, vec3f(0.0)), vec3f(2.2));
-      }
+    if (weight > 0u) {
+      let coord = min(vec2u(uv * vec2f(dims)), dims - vec2u(1u));
+      let tex = textureLoad(srcTex, vec2i(coord), 0);
 
-      let lRel = dot(rgbLin, vec3f(0.2126, 0.7152, 0.0722));
-      let ndc = uv * 2.0 - vec2f(1.0);
-      let r2 = dot(ndc, ndc);
-      let weight = spatialWeight(params.pattern, r2);
+      // Depth-occluded virtual object bypass (sentinel alpha = 0.0 < 0.25).
+      // Opaque terrain with boosted optimized night lights encodes lamp share in alpha ∈ [0.6, 1.0].
+      if (tex.a >= 0.25) {
+        var rgbLin: vec3f;
+        if (params.decodeMode == 1u) {
+          // ldr-gpu (Path 1B-ldr): decode sRGB and invert Naka-Rushton.
+          let y = pow(clamp(tex.rgb, vec3f(0.0), vec3f(1.0)), vec3f(2.2));
+          rgbLin = params.ldrSigma * pow(y / max(vec3f(1.0) - y, vec3f(0.004)), vec3f(params.ldrInvN));
+        } else {
+          // hdr-gpu (Path 1A): unclipped pow(2.2) linear recovery from rgba16float.
+          rgbLin = pow(max(tex.rgb, vec3f(0.0)), vec3f(2.2));
+        }
 
-      if (weight > 0u) {
+        var lRel = dot(rgbLin, vec3f(0.2126, 0.7152, 0.0722));
+        if (params.lampBoost > 1.001 && tex.a < 0.999) {
+          let lampShare = clamp((1.0 - tex.a) * 2.5, 0.0, 1.0);
+          lRel = lRel * ((1.0 - lampShare) + lampShare * params.invLampBoost);
+        }
+
         var bin: u32 = 0u;
         if (lRel > 0.0 && lRel >= params.spaceFloorRel) {
           let relEv = log2(lRel);
-          if (relEv <= -10.0) {
+          if (relEv <= ${WGSL_F32(HISTOGRAM_MIN_REL_EV)}) {
             bin = 1u;
-          } else if (relEv >= 10.0) {
-            bin = 63u;
+          } else if (relEv >= ${WGSL_F32(HISTOGRAM_MAX_REL_EV)}) {
+            bin = ${EXPOSURE_HISTOGRAM_BINS - 1}u;
           } else {
-            let norm = (relEv + 10.0) / 20.0;
-            bin = 1u + min(61u, u32(max(0.0, floor(norm * 62.0))));
+            let scaled = (relEv - (${WGSL_F32(HISTOGRAM_MIN_REL_EV)})) * ${WGSL_F32(HISTOGRAM_INTERIOR_BINS / (HISTOGRAM_MAX_REL_EV - HISTOGRAM_MIN_REL_EV))};
+            bin = 1u + min(${HISTOGRAM_INTERIOR_BINS - 1}u, u32(max(0.0, floor(scaled))));
           }
         }
         atomicAdd(&localBins[bin], weight);
@@ -107,7 +122,7 @@ fn main(
 
   workgroupBarrier();
 
-  if (localIdx < 64u) {
+  if (localIdx < ${EXPOSURE_HISTOGRAM_BINS}u) {
     let count = atomicLoad(&localBins[localIdx]);
     if (count > 0u) {
       atomicAdd(&globalBins[localIdx], count);
@@ -136,7 +151,7 @@ uniform toneParams: vec4f;
 // x: displayWhiteCdPerM2
 // y: ldrSigma
 // z: ldrInvN
-// w: reserved
+// w: precomputed sigmaPowN = pow(0.18, n) * (0.79 / 0.21) (<= 0 falls back to shader compute)
 uniform photometryParams: vec4f;
 
 const LUMA_WEIGHTS = vec3f(0.2126, 0.7152, 0.0722);
@@ -195,27 +210,32 @@ fn toneMapPbrNeutral(colorIn: vec3f) -> vec3f {
   return mix(color, vec3f(newPeak), g);
 }
 
-fn toneMapNakaRushton(linIn: vec3f, n: f32, scotopicStrength: f32, displayWhiteCd: f32) -> vec3f {
+fn toneMapNakaRushton(linIn: vec3f, n: f32, scotopicStrength: f32, displayWhiteCd: f32, sigmaPowNIn: f32) -> vec3f {
   var lin = max(linIn, vec3f(0.0));
   let yInRaw = dot(lin, LUMA_WEIGHTS);
+  var yIn = yInRaw;
 
   // Optional Purkinje scotopic rod shift below 0.1 cd/m².
+#if !defined(TONEMAP_SPECIALIZED) || defined(TONEMAP_SCOTOPIC)
   if (scotopicStrength > 0.001) {
     let yCd = yInRaw * displayWhiteCd;
-    let rodFactor = scotopicStrength * (1.0 - smoothstep(0.002, 0.1, yCd));
-    if (rodFactor > 0.001) {
-      let scotopicY = dot(lin, SCOTOPIC_WEIGHTS);
-      let scotopicRgb = vec3f(scotopicY) * vec3f(0.84, 0.96, 1.15);
-      lin = mix(lin, scotopicRgb, rodFactor);
+    if (yCd < 0.1) {
+      let rodFactor = scotopicStrength * (1.0 - smoothstep(0.002, 0.1, yCd));
+      if (rodFactor > 0.001) {
+        let scotopicY = dot(lin, SCOTOPIC_WEIGHTS);
+        let scotopicRgb = vec3f(scotopicY) * vec3f(0.84, 0.96, 1.15);
+        lin = mix(lin, scotopicRgb, rodFactor);
+        yIn = dot(lin, LUMA_WEIGHTS);
+      }
     }
   }
+#endif
 
-  let yIn = dot(lin, LUMA_WEIGHTS);
   if (yIn <= 1e-7) {
     return vec3f(0.0);
   }
   // Anchor sigma so middle gray (0.18) maps consistently across exponents n.
-  let sigmaPowN = pow(0.18, n) * (0.79 / 0.21);
+  let sigmaPowN = select(pow(0.18, n) * (0.79 / 0.21), sigmaPowNIn, sigmaPowNIn > 0.0);
   let yPow = pow(yIn, n);
   let yOut = yPow / (yPow + sigmaPowN);
   let mapped = lin * (yOut / yIn);
@@ -228,12 +248,33 @@ fn toneMapNakaRushton(linIn: vec3f, n: f32, scotopicStrength: f32, displayWhiteC
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
   let raw = textureSampleLevel(textureSampler, textureSamplerSampler, input.vUV, 0.0);
-  // Depth-occluded virtual object bypass (sentinel alpha = 0.0).
-  if (raw.a < 0.5) {
+  // Depth-occluded virtual object bypass (sentinel alpha = 0.0 < 0.25).
+  if (raw.a < 0.25) {
     fragmentOutputs.color = vec4f(raw.rgb, 1.0);
     return fragmentOutputs;
   }
 
+#ifdef TONEMAP_SPECIALIZED
+  #ifdef TONEMAP_DECODE_LDR
+    let yDec = pow(clamp(raw.rgb, vec3f(0.0), vec3f(1.0)), vec3f(2.2));
+    let lin = uniforms.photometryParams.y * pow(yDec / max(vec3f(1.0) - yDec, vec3f(0.004)), vec3f(uniforms.photometryParams.z)) * uniforms.exposureGain;
+  #else
+    let lin = pow(max(raw.rgb, vec3f(0.0)), vec3f(2.2)) * uniforms.exposureGain;
+  #endif
+
+  #ifdef TONEMAP_OP_AGX
+    let displaySrgb = toneMapAgxSrgb(lin);
+  #elif defined(TONEMAP_OP_NAKA)
+    let mappedLin = toneMapNakaRushton(lin, uniforms.toneParams.y, uniforms.toneParams.z, uniforms.photometryParams.x, uniforms.photometryParams.w);
+    let displaySrgb = pow(clamp(mappedLin, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+  #elif defined(TONEMAP_OP_PBR_NEUTRAL)
+    let mappedLin = toneMapPbrNeutral(lin);
+    let displaySrgb = pow(clamp(mappedLin, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+  #else
+    let mappedLin = clamp(lin, vec3f(0.0), vec3f(1.0));
+    let displaySrgb = pow(mappedLin, vec3f(1.0 / 2.2));
+  #endif
+#else
   var lin: vec3f;
   if (uniforms.toneParams.w > 0.5) {
     // ldr-gpu (Path 1B-ldr): decode sRGB and invert Naka-Rushton.
@@ -252,7 +293,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
   } else {
     var mappedLin: vec3f;
     if (op < 0.5) {
-      mappedLin = toneMapNakaRushton(lin, uniforms.toneParams.y, uniforms.toneParams.z, uniforms.photometryParams.x);
+      mappedLin = toneMapNakaRushton(lin, uniforms.toneParams.y, uniforms.toneParams.z, uniforms.photometryParams.x, uniforms.photometryParams.w);
     } else if (op < 2.5) {
       mappedLin = toneMapPbrNeutral(lin);
     } else {
@@ -260,6 +301,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     }
     displaySrgb = pow(clamp(mappedLin, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
   }
+#endif
 
   fragmentOutputs.color = vec4f(displaySrgb, 1.0);
 }
@@ -275,7 +317,7 @@ uniform vec4 photometryParams;
 
 void main(void) {
   vec4 raw = texture2D(textureSampler, vUV);
-  if (raw.a < 0.5) {
+  if (raw.a < 0.25) {
     gl_FragColor = vec4(raw.rgb, 1.0);
     return;
   }
@@ -284,6 +326,32 @@ void main(void) {
   gl_FragColor = vec4(pow(mapped, vec3(1.0 / 2.2)), 1.0);
 }
 `;
+
+/** Builds Babylon `#define` directives specializing `ExposureToneMap` to the active operator/decode/scotopic path. */
+export function exposureToneMapDefines(
+  pipeline: "hdr-gpu" | "ldr-gpu",
+  toneOperator: "naka-rushton" | "agx" | "pbr-neutral" | "linear",
+  scotopicStrength: number,
+): string {
+  let defines = "#define TONEMAP_SPECIALIZED";
+  if (pipeline === "ldr-gpu") defines += "\n#define TONEMAP_DECODE_LDR";
+  switch (toneOperator) {
+    case "naka-rushton":
+      defines += "\n#define TONEMAP_OP_NAKA";
+      if (scotopicStrength > 0.001) defines += "\n#define TONEMAP_SCOTOPIC";
+      break;
+    case "agx":
+      defines += "\n#define TONEMAP_OP_AGX";
+      break;
+    case "pbr-neutral":
+      defines += "\n#define TONEMAP_OP_PBR_NEUTRAL";
+      break;
+    case "linear":
+      defines += "\n#define TONEMAP_OP_LINEAR";
+      break;
+  }
+  return defines;
+}
 
 export function registerExposureShaders(): void {
   Effect.ShadersStore[EXPOSURE_TONEMAP_PIXEL_KEY] = EXPOSURE_TONEMAP_FRAGMENT_GLSL;

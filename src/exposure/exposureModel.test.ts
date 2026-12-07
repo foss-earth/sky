@@ -14,8 +14,10 @@ import {
   EV_REF,
   EXPOSURE_HISTOGRAM_BINS,
   EXPOSURE_PRESETS,
+  HISTOGRAM_BIN_WIDTH_EV,
   SPACE_FLOOR_CD_PER_M2,
   adaptExposureTarget,
+  adaptationSecondsForSwing,
   binIndexForRelativeLuminance,
   createAdaptationState,
   decodeLdrNakaRushton,
@@ -176,7 +178,7 @@ describe("exposureModel", () => {
 
       // 98% sunlit noon ground at 4000 cd/m² -> EV_key ≈ 14.97
       bins[binIndexForRelativeLuminance(4000 / white, spaceFloorRel)] += 9800;
-      // 2% extreme solar disc at 1e8 cd/m² -> bin 63 overflow
+      // 2% extreme solar disc at 1e8 cd/m² -> overflow bin
       bins[binIndexForRelativeLuminance(1e8 / white, spaceFloorRel)] += 200;
 
       const res = evaluateHistogramMeter(bins, frameEvBase, { highlightHeadroom: 3.8 });
@@ -201,6 +203,79 @@ describe("exposureModel", () => {
     });
   });
 
+  describe("histogram window across large exposure swings", () => {
+    it("meters a bright scene correctly in one reading from a night-adapted frame (+13 EV over)", () => {
+      const frameEvBase = 1.5;
+      const white = whiteLuminanceForEv100(frameEvBase);
+      const spaceFloorRel = SPACE_FLOOR_CD_PER_M2 / white;
+      const bins = new Uint32Array(EXPOSURE_HISTOGRAM_BINS);
+      const lum = 2 ** (15 - 3); // EV100 15 ground
+      bins[binIndexForRelativeLuminance(lum / white, spaceFloorRel)] = 1000;
+      const res = evaluateHistogramMeter(bins, frameEvBase, { highlightHeadroom: 3.8 });
+      expect(res.keyEv100).toBeGreaterThan(14.5);
+      expect(res.keyEv100).toBeLessThan(15.5);
+    });
+
+    it("meters a dark scene correctly in one reading from a daylight-adapted frame (-13 EV under)", () => {
+      const frameEvBase = 15;
+      const white = whiteLuminanceForEv100(frameEvBase);
+      const spaceFloorRel = SPACE_FLOOR_CD_PER_M2 / white;
+      const bins = new Uint32Array(EXPOSURE_HISTOGRAM_BINS);
+      const lum = 2 ** (2 - 3); // EV100 2 night scene
+      bins[binIndexForRelativeLuminance(lum / white, spaceFloorRel)] = 1000;
+      const res = evaluateHistogramMeter(bins, frameEvBase, { highlightHeadroom: 3.8 });
+      expect(res.keyEv100).toBeGreaterThan(1.5);
+      expect(res.keyEv100).toBeLessThan(2.5);
+    });
+
+    it("meters deep moonless night (-6 EV) in one reading from a daylight-adapted frame (evBase 15)", () => {
+      const frameEvBase = 15;
+      const white = whiteLuminanceForEv100(frameEvBase);
+      const spaceFloorRel = SPACE_FLOOR_CD_PER_M2 / white;
+      const bins = new Uint32Array(EXPOSURE_HISTOGRAM_BINS);
+      const lum = 2 ** (-6 - 3); // 0.00195 cd/m² (just above space floor, -23.7 stops below white(15))
+      bins[binIndexForRelativeLuminance(lum / white, spaceFloorRel)] = 1000;
+      const res = evaluateHistogramMeter(bins, frameEvBase, { highlightHeadroom: 3.8 });
+      expect(res.keyEv100).toBeGreaterThan(-6.25);
+      expect(res.keyEv100).toBeLessThan(-5.75);
+    });
+
+    it("meters a bright orbital limb (+17 EV) in one reading from a deep-night frame (evBase -2)", () => {
+      const frameEvBase = -2;
+      const white = whiteLuminanceForEv100(frameEvBase);
+      const spaceFloorRel = SPACE_FLOOR_CD_PER_M2 / white;
+      const bins = new Uint32Array(EXPOSURE_HISTOGRAM_BINS);
+      const lum = 2 ** (17 - 3); // 16384 cd/m² (+16.3 stops above white(-2))
+      bins[binIndexForRelativeLuminance(lum / white, spaceFloorRel)] = 1000;
+      const res = evaluateHistogramMeter(bins, frameEvBase, { highlightHeadroom: 3.8 });
+      expect(res.keyEv100).toBeGreaterThan(16.0);
+      expect(res.keyEv100).toBeLessThan(17.5);
+    });
+
+    it("recovers identical physical luminance after lamp-share alpha encode/decode across lampBoost 1..65536", () => {
+      const phys = 0.002; // unboosted moonlit terrain cd/m²
+      const lamp = 0.004; // true physical city radiance cd/m²
+      const trueTotal = phys + lamp;
+      for (const lampBoost of [1, 2, 16, 1024, 65536]) {
+        const rendered = phys + lamp * lampBoost;
+        const lampShare = (lamp * lampBoost) / rendered;
+        // Exact shader encoding (alpha ∈ [0.6, 1.0]) and WGSL histogram decode
+        const alpha = 1.0 - 0.4 * lampShare;
+        expect(alpha).toBeGreaterThanOrEqual(0.5999);
+        expect(alpha).toBeLessThanOrEqual(1.0);
+        const decodedShare = Math.min(1, Math.max(0, (1 - alpha) * 2.5));
+        const recovered = lampBoost > 1.001 && alpha < 0.999
+          ? rendered * ((1 - decodedShare) + decodedShare / lampBoost)
+          : rendered;
+        expect(recovered).toBeCloseTo(trueTotal, 8);
+      }
+    });
+
+    it("keeps the mid-range resolution under a quarter stop per bin", () => {
+      expect(HISTOGRAM_BIN_WIDTH_EV).toBeLessThan(0.25);
+    });
+  });
+
   describe("Stage 4: perceptual adaptation controller", () => {
     it("applies Stevens slope below EV_REF=15 and 1:1 above EV_REF", () => {
       const range = EXPOSURE_PRESETS["human-eye"].meterRange;
@@ -210,18 +285,19 @@ describe("exposureModel", () => {
       expect(adaptExposureTarget(-10, 0.75, range)).toBe(range.min);
     });
 
-    it("T8: smoothly converges with asymmetric tauUp/tauDown and settles cleanly inside 0.03 EV deadband", () => {
+    it("T8: smoothly converges with asymmetric settle times and settles cleanly inside 0.03 EV deadband", () => {
+      const timing = { settleUpSec: 0.3, settleDownSec: 0.5 };
       let state = createAdaptationState(6.0);
-      let step = stepAdaptation(state, { evTarget: 6.0, dtSec: 0, tauUpSec: 0.35, tauDownSec: 1.8 });
+      let step = stepAdaptation(state, { evTarget: 6.0, dtSec: 0, ...timing });
       state = step.state;
       expect(state.settled).toBe(true);
       expect(state.evDisplay).toBe(6.0);
 
-      // Pan to bright sunlit limb at EV 12.0 -> fast brighten (tauUp = 0.35s)
+      // Pan to bright sunlit limb at EV 12.0 -> a 6-stop brighten finishes inside the 10-stop settle time.
       let frames = 0;
       let rebasedCount = 0;
       while (frames < 300) {
-        step = stepAdaptation(state, { evTarget: 12.0, dtSec: 1 / 60, tauUpSec: 0.35, tauDownSec: 1.8 });
+        step = stepAdaptation(state, { evTarget: 12.0, dtSec: 1 / 60, ...timing });
         state = step.state;
         if (step.rebased) rebasedCount++;
         frames++;
@@ -230,9 +306,153 @@ describe("exposureModel", () => {
       expect(state.settled).toBe(true);
       expect(state.evDisplay).toBe(12.0);
       expect(state.evBase).toBe(12.0);
-      expect(frames).toBeGreaterThan(60);
-      expect(frames).toBeLessThan(150);
+      expect(frames / 60).toBeLessThan(0.3);
+      expect(frames).toBeGreaterThan(6);
       expect(rebasedCount).toBeLessThan(10);
+    });
+
+    describe("settle-time model (exponential with a linear floor)", () => {
+      /** Runs the controller to a constant target and returns when it first came within `within` EV, and when it settled. */
+      function run(from: number, to: number, settleSec: number, fps = 60) {
+        let state = createAdaptationState(from);
+        state = { ...stepAdaptation(state, { evTarget: from, dtSec: 0, settleUpSec: settleSec, settleDownSec: settleSec }).state, settled: false };
+        const dt = 1 / fps;
+        let t = 0;
+        let within1: number | null = null;
+        let previous = state.evDisplay;
+        let monotonic = true;
+        let overshoot = 0;
+        while (t < 30 && !state.settled) {
+          state = stepAdaptation(state, { evTarget: to, dtSec: dt, settleUpSec: settleSec, settleDownSec: settleSec }).state;
+          t += dt;
+          if (to > from ? state.evDisplay < previous - 1e-9 : state.evDisplay > previous + 1e-9) monotonic = false;
+          overshoot = Math.max(overshoot, to > from ? state.evDisplay - to : to - state.evDisplay);
+          if (within1 === null && Math.abs(state.evDisplay - to) <= 1) within1 = t;
+          previous = state.evDisplay;
+        }
+        return { settledAt: t, within1: within1 ?? t, monotonic, overshoot, final: state.evDisplay };
+      }
+
+      it("finishes a full 10-stop change in about the settle time, in both directions, with no exponential tail", () => {
+        for (const settle of [0.3, 0.5, 1.2, 5]) {
+          for (const [from, to] of [[2, 12], [14, 4]] as const) {
+            const result = run(from, to, settle);
+            expect(result.settledAt).toBeGreaterThan(settle * 0.85);
+            expect(result.settledAt).toBeLessThan(settle * 1.1);
+            expect(result.final).toBe(to);
+          }
+        }
+      });
+
+      it("is within one stop of a 10-stop change well before it settles", () => {
+        const result = run(14, 4, 5);
+        expect(result.within1).toBeLessThan(5 * 0.8);
+      });
+
+      it("finishes small changes sooner, matching the model's own prediction", () => {
+        for (const swing of [0.5, 1, 3, 6, 10]) {
+          const result = run(8, 8 + swing, 1);
+          const predicted = adaptationSecondsForSwing(swing, 1);
+          expect(Math.abs(result.settledAt - predicted)).toBeLessThan(0.08);
+        }
+        expect(run(8, 9, 1).settledAt).toBeLessThan(run(8, 18, 1).settledAt);
+      });
+
+      it("never overshoots or reverses, and is frame-rate independent", () => {
+        for (const fps of [20, 30, 60, 144]) {
+          const result = run(3, 13, 0.8, fps);
+          expect(result.monotonic).toBe(true);
+          expect(result.overshoot).toBeLessThanOrEqual(0);
+          expect(Math.abs(result.settledAt - run(3, 13, 0.8, 60).settledAt)).toBeLessThan(0.12);
+        }
+      });
+
+      it("snaps on a zero settle time (camera manual / linear presets)", () => {
+        const state = createAdaptationState(5);
+        const stepped = stepAdaptation({ ...state, initialized: true }, { evTarget: 12, dtSec: 1 / 60, settleUpSec: 0, settleDownSec: 0 });
+        expect(stepped.state.evDisplay).toBe(12);
+        expect(stepped.state.settled).toBe(true);
+      });
+    });
+
+    describe("following a target that arrives in readings", () => {
+      /**
+       * A camera pans across the terminator so the true exposure ramps 14 -> 2 over `panSec`; the meter
+       * reports it at `meterHz` after `latencySec`. Returns what the eye does: the lag behind the truth
+       * once the pan ends, and how stair-stepped the motion is (the largest per-frame change, and how often
+       * the display stalls while still far from the truth).
+       */
+      function follow(meterHz: number, settleSec: number, panSec = 1.5) {
+        const fps = 60;
+        const dt = 1 / fps;
+        const truth = (t: number) => 14 - 12 * Math.min(1, t / panSec);
+        let state = createAdaptationState(14);
+        state = stepAdaptation(state, { evTarget: 14, dtSec: 0, settleUpSec: settleSec, settleDownSec: settleSec }).state;
+        let target = 14;
+        let nextReading = 0;
+        const readings: Array<{ at: number; value: number }> = [];
+        let lagAtPanEnd = 0;
+        let maxJump = 0;
+        let stallFrames = 0;
+        let previous = state.evDisplay;
+        for (let t = 0; t < panSec + 3; t += dt) {
+          if (t >= nextReading) {
+            readings.push({ at: t + 0.02, value: truth(t) });
+            nextReading += 1 / meterHz;
+          }
+          while (readings.length && readings[0].at <= t) target = readings.shift()!.value;
+          state = stepAdaptation(state, { evTarget: target, dtSec: dt, settleUpSec: settleSec, settleDownSec: settleSec }).state;
+          maxJump = Math.max(maxJump, Math.abs(state.evDisplay - previous));
+          if (Math.abs(state.evDisplay - previous) < 0.004 && Math.abs(state.evDisplay - truth(t)) > 0.5) stallFrames += 1;
+          previous = state.evDisplay;
+          if (Math.abs(t - panSec) < dt / 2) lagAtPanEnd = state.evDisplay - truth(t);
+        }
+        return { lagAtPanEnd, maxJump, stallSeconds: stallFrames * dt, final: state.evDisplay };
+      }
+
+      it("tracks a pan across the terminator more smoothly the faster it is metered", () => {
+        const slow = follow(3, 0.5);
+        const fast = follow(15, 0.5);
+        expect(fast.final).toBeCloseTo(2, 1);
+        expect(slow.final).toBeCloseTo(2, 1);
+        expect(fast.stallSeconds).toBeLessThan(slow.stallSeconds + 1e-9);
+        expect(fast.maxJump).toBeLessThan(slow.maxJump);
+        expect(fast.lagAtPanEnd).toBeLessThan(slow.lagAtPanEnd);
+        expect(fast.lagAtPanEnd).toBeLessThan(2.5);
+      });
+
+      it("the default preset is not stuck bright after turning from the sun into the dark", () => {
+        const result = follow(15, EXPOSURE_PRESETS.auto.adaptDownSec);
+        expect(result.lagAtPanEnd).toBeLessThan(2.5);
+        expect(result.final).toBeCloseTo(2, 1);
+      });
+
+      it("the realistic eye preset keeps its lag", () => {
+        const result = follow(15, EXPOSURE_PRESETS["human-eye"].adaptDownSec, 0.5);
+        expect(result.lagAtPanEnd).toBeGreaterThan(5);
+      });
+
+      it("brakes cleanly without overshoot when the metered target reverses mid-transition", () => {
+        let state = createAdaptationState(14);
+        state = stepAdaptation(state, { evTarget: 14, dtSec: 0, settleUpSec: 0.3, settleDownSec: 0.5 }).state;
+        // Ramp downward for 0.15s to build significant negative velocity
+        for (let i = 0; i < 9; i++) {
+          state = stepAdaptation(state, { evTarget: 2, dtSec: 1 / 60, settleUpSec: 0.3, settleDownSec: 0.5 }).state;
+        }
+        expect(state.evVelocity ?? 0).toBeLessThan(-5);
+        const turnTarget = state.evDisplay + 0.5;
+        let minEvAfterTurn = state.evDisplay;
+        let maxEvAfterTurn = state.evDisplay;
+        for (let i = 0; i < 60 && !state.settled; i++) {
+          state = stepAdaptation(state, { evTarget: turnTarget, dtSec: 1 / 60, settleUpSec: 0.3, settleDownSec: 0.5 }).state;
+          minEvAfterTurn = Math.min(minEvAfterTurn, state.evDisplay);
+          maxEvAfterTurn = Math.max(maxEvAfterTurn, state.evDisplay);
+        }
+        expect(minEvAfterTurn).toBeGreaterThanOrEqual(turnTarget - 0.5 - 1e-9);
+        expect(maxEvAfterTurn).toBeLessThanOrEqual(turnTarget + 1e-9);
+        expect(state.settled).toBe(true);
+        expect(state.evDisplay).toBe(turnTarget);
+      });
     });
 
     it("detects teleports (>30° angular or >50% altitude jump) and snaps immediately", () => {
@@ -245,8 +465,8 @@ describe("exposureModel", () => {
       const snapped = stepAdaptation(state, {
         evTarget: 14.5,
         dtSec: 1 / 60,
-        tauUpSec: 0.35,
-        tauDownSec: 1.8,
+        settleUpSec: 0.3,
+        settleDownSec: 0.5,
         instantSnap: true,
       });
       expect(snapped.state.evDisplay).toBe(14.5);

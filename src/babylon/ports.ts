@@ -83,6 +83,10 @@ export interface TerrainLighting {
   aerial?: TerrainAerialPerspective | null;
   /** When true (`ldr-gpu` Path 1B-ldr), encode linear output via invertible Naka-Rushton into 8-bit sRGB. */
   ldrEncode?: boolean;
+  /** When true (`hdr-gpu` Path 1A), preserve unclipped display-encoded HDR RGB (> 1.0) on PBR terrain materials past Babylon's `applyImageProcessing` saturate clamp. */
+  hdrUnclamped?: boolean;
+  /** When true (GPU exposure pipelines with boosted night lights), encode lamp luminance share in output alpha [0.6, 1.0] so the histogram recovers unboosted physical radiance. */
+  encodeLampShareAlpha?: boolean;
 }
 
 /**

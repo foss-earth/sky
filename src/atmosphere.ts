@@ -162,6 +162,9 @@ const FAN_MAX_STEPS = 4096;
 
 const RG = ATMOSPHERE.planetRadiusMeters;
 const RT = ATMOSPHERE.planetRadiusMeters + ATMOSPHERE.thicknessMeters;
+const TOP_SIN_HORIZON = RG / RT;
+const TOP_VIS_LOW = -Math.sqrt(1 - TOP_SIN_HORIZON * TOP_SIN_HORIZON) - TOP_SIN_HORIZON * ATMOSPHERE.sunAngularRadius;
+const TOP_OCCLUDED_DISC_SAFE = (RT * TOP_VIS_LOW) * (RT * TOP_VIS_LOW) * (1 + 1e-12);
 /** Distance from the horizon at sea level to the top of the air. */
 const HORIZON_TO_TOP = Math.sqrt(RT * RT - RG * RG);
 
@@ -353,12 +356,16 @@ function buildAtmosphere(parameters: AtmosphereParameters, now: () => number, nu
     }
   }
 
+  let lastVisR = NaN, lastCosHorizon = 0, lastVisWidth = 0;
   /** The part of the Sun's disc above the horizon of radius `r`, from 0 to 1. */
   function sunVisibility(r: number, muSun: number): number {
-    const sinHorizon = Math.min(1, RG / r);
-    const cosHorizon = -Math.sqrt(Math.max(0, 1 - sinHorizon * sinHorizon));
-    const width = sinHorizon * ATMOSPHERE.sunAngularRadius;
-    return smoothstep(-width, width, muSun - cosHorizon);
+    if (r !== lastVisR) {
+      const sinHorizon = Math.min(1, RG / r);
+      lastCosHorizon = -Math.sqrt(Math.max(0, 1 - sinHorizon * sinHorizon));
+      lastVisWidth = sinHorizon * ATMOSPHERE.sunAngularRadius;
+      lastVisR = r;
+    }
+    return smoothstep(-lastVisWidth, lastVisWidth, muSun - lastCosHorizon);
   }
 
   function sunTransmittanceAt(r: number, muSun: number, out: Rgb): void {
@@ -731,13 +738,17 @@ function buildAtmosphere(parameters: AtmosphereParameters, now: () => number, nu
         sunTransmittanceAt(r, mu, out);
         return out;
       }
-      // From above the air: the Sun's ray misses it, or crosses it from where it enters.
+      // From above the air: the Sun's ray misses it, is blocked by Earth's solid disc, or crosses the air from entry.
       const discriminant = r * r * (mu * mu - 1) + RT * RT;
       if (mu >= 0 || discriminant < 0) {
         out[0] = 1; out[1] = 1; out[2] = 1;
         return out;
       }
-      sunTransmittanceAt(RT, (r * mu - r * mu - Math.sqrt(discriminant)) / RT, out);
+      if (discriminant >= TOP_OCCLUDED_DISC_SAFE) {
+        out[0] = 0; out[1] = 0; out[2] = 0;
+        return out;
+      }
+      sunTransmittanceAt(RT, -Math.sqrt(discriminant) / RT, out);
       return out;
     },
     radiance: radianceAt,

@@ -113,11 +113,15 @@ describe("Sky runtime with its evaluation away from the page", () => {
     };
     for (let frame = 0; frame < 6; frame++) { page.sky.update(); worker.sky.update(); away.answer(); await settle(); }
     worker.sky.update(); compare(9096); expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("worker");
-    const beforeRotation = new Float32Array((worker.scene.getMeshByName("sky-stars") as Mesh).getVerticesData(VertexBuffer.PositionKind)!);
+    const starMesh = worker.scene.getMeshByName("sky-stars") as Mesh;
+    const beforeRotation = starMesh.rotationQuaternion!.asArray();
+    const beforeLocalPos = new Float32Array(starMesh.getVerticesData(VertexBuffer.PositionKind)!);
     world = Matrix.RotationYawPitchRoll(0.4, -0.2, 0.1);
     page.sky.update(); worker.sky.update(); compare(9096);
     expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("worker");
-    expect((worker.scene.getMeshByName("sky-stars") as Mesh).getVerticesData(VertexBuffer.PositionKind)).not.toEqual(beforeRotation);
+    expect(starMesh.rotationQuaternion!.asArray()).not.toEqual(beforeRotation);
+    expect(starMesh.rotationQuaternion!.asArray()).toEqual((page.scene.getMeshByName("sky-stars") as Mesh).rotationQuaternion!.asArray());
+    expect(new Float32Array(starMesh.getVerticesData(VertexBuffer.PositionKind)!)).toEqual(beforeLocalPos);
     away.answer(); await settle(); worker.sky.update(); compare(9096);
     for (const h of [page, worker]) { h.settings.set("sky.time.utcHours", 1); h.sky.update(); }
     const sent = away.sent.at(-1)!.stars!;
@@ -212,7 +216,14 @@ describe("Sky runtime with its evaluation away from the page", () => {
     for (const h of [page, worker]) h.settings.setMany({ "sky.stars.mode": "catalogue", "sky.exposure.mode": "fixed", "sky.exposure.ev100": -8, "sky.time.utcHours": 0 });
     const starsDrawn = (scene: Scene) => {
       const mesh = scene.getMeshByName("sky-stars") as Mesh;
-      return [mesh.isEnabled(), Array.from(mesh.getVerticesData(VertexBuffer.PositionKind)!), Array.from(mesh.getVerticesData(VertexBuffer.ColorKind)!)];
+      const worldMat = mesh.computeWorldMatrix(true);
+      const local = mesh.getVerticesData(VertexBuffer.PositionKind)!;
+      const worldPos: number[] = [];
+      for (let i = 0; i < local.length; i += 3) {
+        const v = Vector3.TransformCoordinates(new Vector3(local[i], local[i + 1], local[i + 2]), worldMat);
+        worldPos.push(v.x, v.y, v.z);
+      }
+      return [mesh.isEnabled(), worldPos, Array.from(mesh.getVerticesData(VertexBuffer.ColorKind)!)];
     };
     for (let frame = 0; frame < 5; frame++) { page.sky.update(); worker.sky.update(); await settle(); }
     expect(away.sent.some(request => request.stars && "generation" in request.stars && request.stars.catalogue?.directions.length === 9)).toBe(true);

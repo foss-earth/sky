@@ -22,6 +22,7 @@ import { whiteLuminanceForEv100 } from "../skyState.js";
 import {
   EXPOSURE_HISTOGRAM_WGSL,
   EXPOSURE_TONEMAP_SHADER_NAME,
+  exposureToneMapDefines,
   registerExposureShaders,
 } from "./exposureShaders.js";
 
@@ -49,6 +50,8 @@ export interface ExposurePassConfig {
   meterHz: number;
   /** When false (e.g. fixed exposure mode), PostProcess 0 still tone-maps but skips compute histogram dispatches. */
   meteringActive: boolean;
+  /** Ratio `lampsScale / scale` (>= 1) for boosted optimized night lights, used to recover unboosted physical radiance in the histogram. */
+  lampBoost?: number;
 }
 
 export interface ExposurePassOptions {
@@ -59,6 +62,12 @@ export interface ExposurePassOptions {
   accepts?: (camera: Camera) => boolean;
   /** Invoked asynchronously when a 64-bin GPU histogram readback resolves, tagged with its exact `frameEvBase`. */
   onHistogram: (bins: Uint32Array, frameEvBase: number) => void;
+  /**
+   * Asks the host to render one more frame. Rendering is demand-driven, so a frame whose reading was
+   * skipped (throttled, or one already in flight) would otherwise never be metered: the last reading
+   * would stay stale and the exposure could settle on a view the camera has already left.
+   */
+  requestFrame?: () => void;
 }
 
 export interface ExposurePass {
@@ -151,6 +160,7 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
   let camera: Camera | null = null;
   let pass: PostProcess | null = null;
   let passPipeline: "hdr-gpu" | "ldr-gpu" | null = null;
+  let passDefines = "";
   let generation = 0;
 
   let config: ExposurePassConfig = {
@@ -165,6 +175,7 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     scotopicStrength: 0.35,
     meterHz: 3,
     meteringActive: false,
+    lampBoost: 1,
   };
 
   // Compute histogram WebGPU resources (lazily created for current GPUDevice)
@@ -177,12 +188,20 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
   let stagingSlot = 0;
   let inFlight = false;
   let lastDispatchMs = -Infinity;
+  /** A frame wanted a reading while one was in flight; take another as soon as it lands. */
+  let pendingMeter = false;
+  let trailingTimer: ReturnType<typeof setTimeout> | null = null;
   const paramsU32 = new Uint32Array(8);
   const paramsF32 = new Float32Array(paramsU32.buffer);
+  const readbackBins = new Uint32Array(EXPOSURE_HISTOGRAM_BINS);
+  let cachedBindGroupTexture: GPUTexture | null = null;
+  let cachedBindGroupView: GPUTextureView | null = null;
+  let cachedBindGroup: GPUBindGroup | null = null;
 
   // Per-frame capture recorded inside PostProcess.onApply
   let renderedThisFrame = false;
   let renderedEvBase = 12;
+  let renderedLampBoost = 1;
   let renderedTexture: InternalTexture | null = null;
   let renderedWidth = 0;
   let renderedHeight = 0;
@@ -202,9 +221,27 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
   const attachedTo = (target: Camera | null): boolean =>
     target !== null && pass !== null && passesOf(target).includes(pass);
 
+  function clearTrailing(): void {
+    if (trailingTimer !== null) clearTimeout(trailingTimer);
+    trailingTimer = null;
+    pendingMeter = false;
+  }
+
+  /** Takes the reading a throttled frame skipped, once the throttle allows, by rendering one more frame. */
+  function scheduleTrailingMeter(waitMs: number): void {
+    if (trailingTimer !== null || !options.requestFrame) return;
+    const scheduledAfter = lastDispatchMs;
+    trailingTimer = setTimeout(() => {
+      trailingTimer = null;
+      if (disposed || suspended || lastDispatchMs > scheduledAfter) return;
+      options.requestFrame?.();
+    }, Math.max(1, Math.ceil(waitMs)) + 2);
+  }
+
   function destroyComputeResources(): void {
     generation++;
     inFlight = false;
+    clearTrailing();
     globalBinsBuffer?.destroy();
     paramsBuffer?.destroy();
     if (stagingBuffers) {
@@ -217,6 +254,9 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     computePipeline = null;
     bindGroupLayout = null;
     computeDevice = null;
+    cachedBindGroupTexture = null;
+    cachedBindGroupView = null;
+    cachedBindGroup = null;
     renderedThisFrame = false;
     renderedTexture = null;
   }
@@ -296,12 +336,15 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     pass.dispose(camera ?? undefined);
     pass = null;
     passPipeline = null;
+    passDefines = "";
     renderedThisFrame = false;
     renderedTexture = null;
     cost.rtBytes = 0;
   }
 
-  function createToneMapPass(targetPipeline: "hdr-gpu" | "ldr-gpu"): PostProcess {
+  const NAKA_ANCHOR_SCALE = 0.79 / 0.21;
+
+  function createToneMapPass(targetPipeline: "hdr-gpu" | "ldr-gpu", initialDefines: string): PostProcess {
     const textureType =
       targetPipeline === "hdr-gpu"
         ? Constants.TEXTURETYPE_HALF_FLOAT
@@ -311,6 +354,7 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
       EXPOSURE_TONEMAP_SHADER_NAME,
       {
         uniforms: ["exposureGain", "toneParams", "photometryParams"],
+        defines: engine.isWebGPU ? initialDefines : undefined,
         size: 1,
         samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
         engine,
@@ -327,12 +371,14 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
       const opIdx = toneOperatorIndex(config.toneOperator);
       const decodeMode = targetPipeline === "ldr-gpu" ? 1 : 0;
       const displayWhite = whiteLuminanceForEv100(config.evDisplay);
+      const sigmaPowN = Math.pow(0.18, config.nakaExponent) * NAKA_ANCHOR_SCALE;
       effect.setFloat("exposureGain", gain);
       effect.setFloat4("toneParams", opIdx, config.nakaExponent, config.scotopicStrength, decodeMode);
-      effect.setFloat4("photometryParams", displayWhite, LDR_ENCODE_SIGMA, 1 / LDR_ENCODE_N, 0);
+      effect.setFloat4("photometryParams", displayWhite, LDR_ENCODE_SIGMA, 1 / LDR_ENCODE_N, sigmaPowN);
 
       renderedThisFrame = true;
       renderedEvBase = config.evBase;
+      renderedLampBoost = Math.max(1, config.lampBoost ?? 1);
       renderedTexture = created.inputTexture?.texture ?? null;
       renderedWidth = Math.max(created.width, 0);
       renderedHeight = Math.max(created.height, 0);
@@ -378,9 +424,16 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
       destroyPass();
     }
 
+    const desiredDefines = engine.isWebGPU
+      ? exposureToneMapDefines(wanted, config.toneOperator, config.scotopicStrength)
+      : "";
     if (!pass) {
-      pass = createToneMapPass(wanted);
+      pass = createToneMapPass(wanted, desiredDefines);
       passPipeline = wanted;
+      passDefines = desiredDefines;
+    } else if (engine.isWebGPU && passDefines !== desiredDefines) {
+      pass.updateEffect(desiredDefines);
+      passDefines = desiredDefines;
     }
 
     const ratio = readEasuRatio(camera);
@@ -398,11 +451,17 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     renderedThisFrame = false;
 
     if (disposed || suspended || !pass || !passPipeline || !config.meteringActive) return;
-    if (inFlight) return;
+    if (inFlight) {
+      pendingMeter = true;
+      return;
+    }
 
     const nowMs = clock();
     const minIntervalMs = 1000 / Math.max(0.5, config.meterHz);
-    if (nowMs - lastDispatchMs < minIntervalMs) return;
+    if (nowMs - lastDispatchMs < minIntervalMs) {
+      scheduleTrailingMeter(minIntervalMs - (nowMs - lastDispatchMs));
+      return;
+    }
 
     const gpuTex = gpuTextureOf(renderedTexture);
     if (!gpuTex) return;
@@ -414,7 +473,6 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     // Ensure the source texture supports TEXTURE_BINDING (Babylon PostProcess input textures do).
     if ((gpuTex.texture.usage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) === 0) return;
 
-    const view = gpuTex.view ?? gpuTex.texture.createView();
     const staging = stagingBuffers[stagingSlot];
     stagingSlot = 1 - stagingSlot;
 
@@ -425,22 +483,34 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     paramsF32[2] = SPACE_FLOOR_CD_PER_M2 / Math.max(white, 1e-12);
     paramsF32[3] = LDR_ENCODE_SIGMA;
     paramsF32[4] = 1 / LDR_ENCODE_N;
-    paramsF32[5] = 0;
-    paramsF32[6] = 0;
+    paramsF32[5] = renderedLampBoost;
+    paramsF32[6] = renderedLampBoost > 1.001 ? 1 / renderedLampBoost : 1;
     paramsF32[7] = 0;
 
     const submitStartMs = clock();
     try {
       computeDevice.queue.writeBuffer(paramsBuffer, 0, paramsU32);
-      const bindGroup = computeDevice.createBindGroup({
-        label: "foss-earth-exposure-histogram-bg",
-        layout: bindGroupLayout,
-        entries: [
-          { binding: 0, resource: view },
-          { binding: 1, resource: { buffer: globalBinsBuffer } },
-          { binding: 2, resource: { buffer: paramsBuffer } },
-        ],
-      });
+      const explicitView = gpuTex.view;
+      let bindGroup = cachedBindGroup;
+      if (
+        !bindGroup
+        || cachedBindGroupTexture !== gpuTex.texture
+        || (explicitView !== null && cachedBindGroupView !== explicitView)
+      ) {
+        const view = explicitView ?? gpuTex.texture.createView();
+        bindGroup = computeDevice.createBindGroup({
+          label: "foss-earth-exposure-histogram-bg",
+          layout: bindGroupLayout,
+          entries: [
+            { binding: 0, resource: view },
+            { binding: 1, resource: { buffer: globalBinsBuffer } },
+            { binding: 2, resource: { buffer: paramsBuffer } },
+          ],
+        });
+        cachedBindGroupTexture = gpuTex.texture;
+        cachedBindGroupView = view;
+        cachedBindGroup = bindGroup;
+      }
       const encoder = computeDevice.createCommandEncoder({
         label: "foss-earth-exposure-histogram-enc",
       });
@@ -468,12 +538,16 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
       () => {
         try {
           const mapped = staging.getMappedRange();
-          const bins = new Uint32Array(mapped).slice();
+          readbackBins.set(new Uint32Array(mapped));
           staging.unmap();
           inFlight = false;
           cost.readbackLatencyMs = Math.max(0, clock() - submitStartMs);
           if (!disposed && !suspended && capturedGeneration === generation) {
-            onHistogram(bins, frameEvBase);
+            onHistogram(readbackBins, frameEvBase);
+            if (pendingMeter) {
+              pendingMeter = false;
+              options.requestFrame?.();
+            }
           }
         } catch {
           inFlight = false;
@@ -492,8 +566,31 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
   return {
     sync(next) {
       if (disposed) return;
-      config = { ...next };
-      reconcile();
+      const structuralChanged =
+        config.enabled !== next.enabled
+        || config.pipeline !== next.pipeline
+        || config.toneOperator !== next.toneOperator
+        || (config.scotopicStrength > 0.001) !== (next.scotopicStrength > 0.001)
+        || camera !== scene.activeCamera
+        || (pass !== null && (!camera || passesOf(camera)[0] !== pass));
+      config.enabled = next.enabled;
+      config.pipeline = next.pipeline;
+      config.toneOperator = next.toneOperator;
+      config.meterPattern = next.meterPattern;
+      config.evBase = next.evBase;
+      config.evDisplay = next.evDisplay;
+      config.rendererExposureEV = next.rendererExposureEV;
+      config.nakaExponent = next.nakaExponent;
+      config.scotopicStrength = next.scotopicStrength;
+      config.meterHz = next.meterHz;
+      config.meteringActive = next.meteringActive;
+      config.lampBoost = next.lampBoost;
+      if (structuralChanged || (next.enabled && !pass && engine.isWebGPU && (next.pipeline === "hdr-gpu" || next.pipeline === "ldr-gpu"))) {
+        reconcile();
+      } else if (pass && camera) {
+        const ratio = readEasuRatio(camera);
+        setPassRatio(pass, ratio);
+      }
     },
     isActive: () => pass !== null && attachedTo(camera),
     activeGpuPipeline: () => (pass !== null && attachedTo(camera) ? passPipeline : null),
