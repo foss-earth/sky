@@ -171,7 +171,7 @@ describe("Sky host/runtime lifecycle", () => {
   it("meters the visible globe in orbit and still blends to local ground at lower altitude", () => {
     // 0° N 0° E on the equinox at 19:00 UTC: the Sun is about 13° down.
     const at = (altMeters: number) => {
-      const h = harness({ ecefToGeodetic: () => ({ latRad: 0, lonRad: 0, altMeters }) }, settings => settings.set("sky.time.utcHours", 19));
+      const h = harness({ ecefToGeodetic: () => ({ latRad: 0, lonRad: 0, altMeters }) }, settings => settings.setMany({ "sky.exposure.pipeline": "legacy", "sky.exposure.meterRange": { min: 1, max: 16 }, "sky.time.utcHours": 19 }));
       h.sky.update();
       return h;
     };

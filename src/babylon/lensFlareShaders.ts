@@ -48,12 +48,24 @@ void main() {
   vUV = uv;
   vEnergy = color * visible * ready;
 }`;
+// outputMode: 0 = clamped SDR (legacy/analytical), 1 = unclamped HDR (hdr-gpu), 2 = invertible Naka-Rushton (ldr-gpu).
 export const quadFragmentGlsl = `precision highp float;
 uniform sampler2D imageSampler;
+uniform float outputMode;
 varying vec2 vUV; varying vec3 vEnergy;
 void main() {
   float kernel = dot(texture2D(imageSampler, vUV).rgb, vec3(1.0, 1.0 / 255.0, 1.0 / 65025.0));
-  gl_FragColor = vec4(pow(clamp(kernel * vEnergy, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+  vec3 lin = max(kernel * vEnergy, vec3(0.0));
+  vec3 encoded;
+  if (outputMode > 1.5) {
+    vec3 ln = pow(lin, vec3(0.85));
+    encoded = ln / (ln + vec3(0.554784736));
+  } else if (outputMode > 0.5) {
+    encoded = lin;
+  } else {
+    encoded = min(lin, vec3(1.0));
+  }
+  gl_FragColor = vec4(pow(encoded, vec3(1.0 / 2.2)), 1.0);
 }`;
 export const quadVertexWgsl = `
 attribute position: vec3f; attribute uv: vec2f; attribute color: vec3f;
@@ -73,8 +85,19 @@ varying vUV: vec2f; varying vEnergy: vec3f;
 }`;
 export const quadFragmentWgsl = `
 var imageSamplerSampler: sampler; var imageSampler: texture_2d<f32>;
+uniform outputMode: f32;
 varying vUV: vec2f; varying vEnergy: vec3f;
 @fragment fn main(input: FragmentInputs) -> FragmentOutputs {
   let kernel = dot(textureSample(imageSampler, imageSamplerSampler, input.vUV).rgb, vec3f(1.0, 1.0 / 255.0, 1.0 / 65025.0));
-  fragmentOutputs.color = vec4f(pow(clamp(kernel * input.vEnergy, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2)), 1.0);
+  let lin = max(kernel * input.vEnergy, vec3f(0.0));
+  var encoded: vec3f;
+  if (uniforms.outputMode > 1.5) {
+    let ln = pow(lin, vec3f(0.85));
+    encoded = ln / (ln + vec3f(0.554784736));
+  } else if (uniforms.outputMode > 0.5) {
+    encoded = lin;
+  } else {
+    encoded = min(lin, vec3f(1.0));
+  }
+  fragmentOutputs.color = vec4f(pow(encoded, vec3f(1.0 / 2.2)), 1.0);
 }`;

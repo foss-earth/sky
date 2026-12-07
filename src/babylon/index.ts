@@ -6,3 +6,5 @@ export * from "./createGroundLightProbe.js";
 export * from "./createLightPoints.js";
 export type { LensFlareMode, LensFlareState } from "./lensFlareModel.js";
 export * from "./readings.js";
+export * from "./createExposurePass.js";
+export * from "./exposureShaders.js";

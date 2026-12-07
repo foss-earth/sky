@@ -89,9 +89,33 @@ export function skyReadings(environment: () => SkyEnvironment | null, on: () => 
       if (ap.status === "unsupported") return `Fallback off: ${ap.reason ?? "unsupported tier"}`;
       return ap.mode === "off" ? "Off (0 KiB GPU, 0 ms)" : ap.reason ?? "Off";
     }],
+    ["sky.exposure.pipeline", () => {
+      const exp = environment()?.exposure;
+      if (!exp) return null;
+      if (exp.pipeline === "legacy") return "Legacy incident meter (0 extra RT, linear hard clip)";
+      if (exp.pipeline === "analytical") {
+        return exp.requestedPipeline !== "analytical"
+          ? `Analytical 25-ray frustum prior (fallback from ${exp.requestedPipeline}; 0 extra RT)`
+          : "Analytical 25-ray frustum prior (0 extra RT, direct output)";
+      }
+      const label = exp.pipeline === "hdr-gpu" ? "WebGPU HDR (FP16)" : "WebGPU LDR (8-bit)";
+      const rtMib = (exp.cost.rtBytes / 1_048_576).toFixed(1);
+      return `${label} · ${exp.toneOperator} · RT ${rtMib} MiB · hist ${exp.cost.histogramGpuMs.toFixed(2)} ms (${exp.cost.dispatches})`;
+    }],
+    ["sky.exposure.preset", () => {
+      const exp = environment()?.exposure;
+      if (!exp) return null;
+      return `Display EV ${exp.evDisplay.toFixed(2)} (base ${exp.evBase.toFixed(2)}, target ${exp.evTarget.toFixed(2)}, ${exp.settled ? "settled" : "adapting"}) · active ${Math.round(exp.activeShare * 100)}%`;
+    }],
     ["sky.exposure.mode", () => {
       const sky = environment();
       if (!sky) return null;
+      if (sky.exposure.pipeline !== "legacy") {
+        const exp = sky.exposure;
+        const held = sky.exposureHeld === "dark" ? ", below the range, so the scene is left dark"
+          : sky.exposureHeld === "bright" ? ", above the range, so the scene is left bright" : "";
+        return `EV ${exp.evDisplay.toFixed(1)} at ISO 100 (${exp.meterPattern}): white is ${formatLight(sky.whiteLuminance, "cd/m²")}, key EV ${exp.keyEv100.toFixed(1)}, highlight EV ${exp.highlightEv100.toFixed(1)}, ${Math.round(exp.activeShare * 100)}% active${held}`;
+      }
       const adapted = Math.abs(sky.adaptedEv100 - sky.meteredEv100) > 0.05 ? `; the meter reads EV ${sky.meteredEv100.toFixed(1)}, adapted to EV ${sky.adaptedEv100.toFixed(1)}` : "";
       const held = sky.exposureHeld === "dark" ? `, below the range, so the scene is left dark`
         : sky.exposureHeld === "bright" ? `, above the range, so the scene is left bright` : "";

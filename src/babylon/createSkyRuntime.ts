@@ -1,4 +1,5 @@
 import {
+  Camera,
   Color3,
   Color4,
   Constants,
@@ -17,7 +18,27 @@ import {
   type AbstractMesh,
   type Scene,
 } from "@babylonjs/core";
-import type { NightLightsExposureMode, SkyModel, StarExposureMode } from "../settings.js";
+import { syncExposurePresetChange, type NightLightsExposureMode, type SkyModel, type StarExposureMode } from "../settings.js";
+import {
+  EV_REF,
+  SETTLE_DEADBAND_EV,
+  adaptExposureTarget,
+  createAdaptationState,
+  encodeLdrNakaRushton,
+  evaluateAnalyticalFrustumPrior,
+  evaluateHistogramMeter,
+  isCameraTeleport,
+  stepAdaptation,
+  type AdaptationState,
+  type CameraPoseSample,
+  type ExposurePipeline,
+  type ExposurePresetId,
+  type FrustumBasis,
+  type HistogramMeterResult,
+  type MeterPattern,
+  type ToneOperator,
+} from "../exposure/exposureModel.js";
+import { createExposurePass, type ExposurePass, type ExposurePassCost } from "./createExposurePass.js";
 import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { isNumberRange } from "@g-ai/3d-ui/settings";
 import { ATMOSPHERE, createAtmosphere, createAtmosphereFromTables, type Atmosphere, type Rgb } from "../atmosphere.js";
@@ -147,6 +168,37 @@ export interface SkyNightLights {
   exposureHidden?: boolean;
 }
 
+export interface SkyExposureTelemetry {
+  /** Requested pipeline setting (`hdr-gpu`, `ldr-gpu`, `analytical`, or `legacy`). */
+  requestedPipeline: ExposurePipeline;
+  /** Effective active pipeline on this hardware and camera. */
+  pipeline: ExposurePipeline;
+  preset: ExposurePresetId;
+  toneOperator: ToneOperator;
+  meterPattern: MeterPattern;
+  /** Exposure the scene lights, dome, and terrain were authored at (EV100). */
+  evBase: number;
+  /** Smoothly adapted display exposure applied to output (EV100). */
+  evDisplay: number;
+  /** Current target exposure from the active meter and adaptation curve (EV100). */
+  evTarget: number;
+  /** Raw scene metered EV100 before perceptual adaptation compression. */
+  meteredEv100: number;
+  /** Spatial-weighted trimmed key EV100. */
+  keyEv100: number;
+  /** Highlight-protector EV100. */
+  highlightEv100: number;
+  /** Stage 1 25-ray analytical frustum prior EV100 (null in legacy mode). */
+  priorEv100: number | null;
+  /** Share of frustum taps above the 0.001 cd/m² space floor (0..1). */
+  activeShare: number;
+  /** True once `|evDisplay - evTarget| <= 0.03 EV` (idle render loop sleeps cleanly). */
+  settled: boolean;
+  /** True when PostProcess 0 owns `renderer.exposureEV` and host should hold `scene.imageProcessingConfiguration.exposure = 1`. */
+  ownsExposureCompensation: boolean;
+  cost: ExposurePassCost;
+}
+
 export interface SkyEnvironment {
   model: Exclude<SkyModel, "off">;
   /** The Sun's, the Moon's and the sky's light at the viewpoint, in lux and cd/m². */
@@ -204,6 +256,8 @@ export interface SkyEnvironment {
     gpuBytes: number;
     buildMs: number;
   };
+  /** Photometric frustum metering, temporal adaptation, and tone-mapping telemetry. */
+  exposure: SkyExposureTelemetry;
   cost: SkyCost;
 }
 
@@ -228,6 +282,8 @@ export interface SkyRuntime {
   subscribe(listener: (environment: SkyEnvironment | null) => void): () => void;
   /** Whether the sky's lights light the scene, in place of the runtime's fill lights. */
   isLighting(): boolean;
+  /** True when PostProcess 0 (`ExposureToneMap`) applies `renderer.exposureEV`, so the host should hold `scene.imageProcessingConfiguration.exposure = 1`. */
+  ownsExposureCompensation(): boolean;
   /** Lights the ground is lit by besides the sky, such as an aircraft's landing lights, at most four. Call it as they move. */
   setGroundLights(lights: readonly SkyGroundLight[]): void;
   /** Where the light from the ground is measured from, in the scene, such as an aircraft; the camera when null. */
@@ -265,6 +321,8 @@ export interface SkyRuntimeOptions {
   requestRender(): void;
   /** Called when the sky's lights start or stop lighting the scene. */
   onLightingChange(active: boolean): void;
+  /** Called when `ExposureToneMap` starts or stops owning `renderer.exposureEV`. */
+  onExposureCompensationOwnershipChange?: (owned: boolean) => void;
   /** The host identifies ground meshes rendered by the light-from-ground probe. */
   isGround(mesh: AbstractMesh): boolean;
   /** Host UTC clock, in ms since 1970. */
@@ -302,7 +360,10 @@ const EVALUATED_IDS = [
   "sky.stars.atmosphere",
 ] as const;
 const PRESENTED_IDS = [
-  "sky.exposure.mode", "sky.exposure.meterPolicy", "sky.exposure.meterRange", "sky.exposure.ev100", "sky.exposure.adaptation", "sky.exposure.groundMeterAltitude", "sky.surface.lighting",
+  "sky.exposure.preset", "sky.exposure.pipeline", "sky.exposure.toneOperator", "sky.exposure.meterPattern",
+  "sky.exposure.mode", "sky.exposure.meterPolicy", "sky.exposure.meterRange", "sky.exposure.ev100",
+  "sky.exposure.adaptation", "sky.exposure.adaptUpSec", "sky.exposure.adaptDownSec", "sky.exposure.highlightHeadroom",
+  "sky.exposure.nakaExponent", "sky.exposure.scotopicStrength", "sky.exposure.meterHz", "sky.exposure.groundMeterAltitude", "sky.surface.lighting",
   "sky.surface.albedoScale", "renderer.exposureEV", "sky.stars.mode", "sky.stars.exposure", "sky.stars.limitingMagnitude", "sky.stars.sizePx",
   "sky.stars.curveSceneEv", "sky.stars.curveStarEv", "sky.groundLight.mode", "sky.nightLights.mode", "sky.nightLights.exposure", "sky.nightLights.curveSceneEv", "sky.nightLights.curveLightEv", "sky.nightLights.colourTemperature",
   "sky.nightLights.floor", "sky.nightLights.radiancePerEmittance", "sky.nightLights.groundReflectance",
@@ -334,6 +395,31 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   const timers = options.timers;
   const isHidden = options.isHidden;
   const number = (id: string): number => settings.get<number>(id);
+  const readNumber = (id: string, fallback: number): number => (settings.has(id) ? settings.get<number>(id) : fallback);
+  const requestedPipeline = (): ExposurePipeline => {
+    if (!settings.has("sky.exposure.pipeline")) return "legacy";
+    const value = settings.get("sky.exposure.pipeline");
+    return value === "hdr-gpu" || value === "ldr-gpu" || value === "analytical" || value === "legacy" ? value : "hdr-gpu";
+  };
+  const exposurePreset = (): ExposurePresetId => {
+    if (!settings.has("sky.exposure.preset")) return "human-eye";
+    const value = settings.get("sky.exposure.preset");
+    return value === "human-eye" || value === "digital-camera" || value === "manual-camera" || value === "cartographic" || value === "linear" || value === "custom" ? value : "human-eye";
+  };
+  const toneOperator = (): ToneOperator => {
+    if (!settings.has("sky.exposure.toneOperator")) return "naka-rushton";
+    const value = settings.get("sky.exposure.toneOperator");
+    return value === "naka-rushton" || value === "agx" || value === "pbr-neutral" || value === "linear" ? value : "naka-rushton";
+  };
+  const meterPattern = (): MeterPattern => {
+    if (!settings.has("sky.exposure.meterPattern")) return "fovea";
+    const value = settings.get("sky.exposure.meterPattern");
+    return value === "fovea" || value === "matrix" || value === "spot" || value === "average" ? value : "fovea";
+  };
+  const meterRangeValue = (): { min: number; max: number } => {
+    const range = settings.has("sky.exposure.meterRange") ? settings.get("sky.exposure.meterRange") : null;
+    return isNumberRange(range) ? { min: range.min, max: range.max } : { min: 0.5, max: 16.5 };
+  };
   const model = (): SkyModel => {
     const value = settings.get("sky.model");
     return value === "lights" || value === "dome" ? value : "off";
@@ -426,7 +512,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   let directLight: DirectionalLight | null = null;
   let skyLight: HemisphericLight | null = null;
   /** `writtenScale`: the scale the mesh's vertices were last written at; null until written and once the geometry is filled again. */
-  let dome: { mesh: Mesh; material: StandardMaterial; geometry: SkyDomeGeometry; positions: Float32Array; colors: Float32Array; key: string; writtenScale: number | null } | null = null;
+  let dome: { mesh: Mesh; material: StandardMaterial; geometry: SkyDomeGeometry; positions: Float32Array; colors: Float32Array; key: string; writtenScale: number | null; writtenMode: "linear" | "ldr" | null } | null = null;
   /** The background the scene had, kept while the sky's own colour is shown, and the one the sky set. */
   let backgroundBefore: Color4 | null = null;
   let backgroundSet: Color4 | null = null;
@@ -434,6 +520,161 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   let backgroundLinear: Rgb = [0, 0, 0];
   let timer: number | null = null;
   const fromScene = new Matrix();
+  const presetSyncGuard = { syncing: false };
+
+  const EMPTY_EXPOSURE_COST: ExposurePassCost = { histogramGpuMs: 0, readbackLatencyMs: 0, toneMapGpuMs: 0, rtBytes: 0, dispatches: 0 };
+  let exposurePass: ExposurePass | null = null;
+  let lastOwnsExposureComp = false;
+  let adaptationState: AdaptationState | null = null;
+  let lastAdaptationAtMs = -Infinity;
+  let lastCameraPose: CameraPoseSample | null = null;
+  let lastPriorPose: CameraPoseSample | null = null;
+  let lastPriorKey = "";
+  let latestPriorReading: HistogramMeterResult | null = null;
+  let latestGpuReading: (HistogramMeterResult & { frameEvBase: number; pattern: MeterPattern; headroom: number; poseEpoch: number }) | null = null;
+  let poseEpoch = 0;
+  let snapExposureNext = false;
+  let sceneWhiteLuminance = 1;
+  let lastEffectivePipeline: ExposurePipeline | null = null;
+  let lastStarsEv100: number | null = null;
+  let activeExposureTelemetry: SkyExposureTelemetry | null = null;
+  let activeExposureHeld: "dark" | "bright" | null = null;
+  let activeAdaptedEv100 = 15;
+  let activeMeteredEv100 = 15;
+
+  const camForwardLocal = new Vector3();
+  const camRightLocal = new Vector3(1, 0, 0);
+  const camUpLocal = new Vector3(0, 1, 0);
+  const camForwardScene = new Vector3();
+  const camRightScene = new Vector3();
+  const camUpScene = new Vector3();
+  const camForwardEcef = new Vector3();
+  const camRightEcef = new Vector3();
+  const camUpEcef = new Vector3();
+  const camPosEcef = new Vector3();
+
+  const engineForLoss = scene.getEngine();
+  const contextLostObserver = engineForLoss.onContextLostObservable.add(() => {
+    exposurePass?.suspend();
+  });
+  const contextRestoredObserver = engineForLoss.onContextRestoredObservable.add(() => {
+    exposurePass?.resume();
+    snapExposureNext = true;
+    present = true;
+    if (!disposed) options.requestRender();
+  });
+
+  function setOwnsExposureCompensation(owned: boolean): void {
+    if (lastOwnsExposureComp === owned) return;
+    lastOwnsExposureComp = owned;
+    options.onExposureCompensationOwnershipChange?.(owned);
+  }
+
+  function disposeExposurePass(): void {
+    const previous = exposurePass;
+    exposurePass = null;
+    previous?.dispose();
+    setOwnsExposureCompensation(false);
+  }
+
+  function handleHistogramReadback(bins: Uint32Array, frameEvBase: number): void {
+    if (disposed || model() === "off") return;
+    const req = requestedPipeline();
+    if (req === "legacy" || req === "analytical") return;
+    const pattern = meterPattern();
+    const headroom = readNumber("sky.exposure.highlightHeadroom", 3.8);
+    const reading = evaluateHistogramMeter(bins, frameEvBase, { highlightHeadroom: headroom });
+    latestGpuReading = { ...reading, frameEvBase, pattern, headroom, poseEpoch };
+    if (settings.get("sky.exposure.mode") !== "fixed") {
+      const targetEv = adaptExposureTarget(reading.meteredEv100, readNumber("sky.exposure.adaptation", 0.75), meterRangeValue());
+      if (!adaptationState || Math.abs(targetEv - adaptationState.evDisplay) > SETTLE_DEADBAND_EV) {
+        if (adaptationState) {
+          adaptationState.evTarget = targetEv;
+          adaptationState.settled = false;
+        }
+        options.requestRender();
+      }
+    }
+  }
+
+  function syncExposurePass(active: boolean, evBase: number, evDisplay: number): ExposurePipeline {
+    const req = requestedPipeline();
+    const wantsGpu = active && (req === "hdr-gpu" || req === "ldr-gpu");
+    if (wantsGpu && !exposurePass) {
+      exposurePass = createExposurePass({
+        scene,
+        engine: scene.getEngine(),
+        clock,
+        onHistogram: handleHistogramReadback,
+      });
+    }
+    if (exposurePass) {
+      exposurePass.sync({
+        enabled: wantsGpu,
+        pipeline: req,
+        toneOperator: toneOperator(),
+        meterPattern: meterPattern(),
+        evBase,
+        evDisplay,
+        rendererExposureEV: number("renderer.exposureEV"),
+        nakaExponent: readNumber("sky.exposure.nakaExponent", 0.85),
+        scotopicStrength: readNumber("sky.exposure.scotopicStrength", 0.35),
+        meterHz: readNumber("sky.exposure.meterHz", 3),
+        meteringActive: wantsGpu && settings.get("sky.exposure.mode") !== "fixed",
+      });
+    }
+    const effective: ExposurePipeline = !active
+      ? req
+      : req === "legacy"
+        ? "legacy"
+        : req === "analytical"
+          ? "analytical"
+          : exposurePass?.activeGpuPipeline() ?? "analytical";
+    setOwnsExposureCompensation(active && (effective === "hdr-gpu" || effective === "ldr-gpu"));
+    return effective;
+  }
+
+  function cameraFrustum(world: Matrix | null, altitudeMeters: number): { frustum: FrustumBasis; pose: CameraPoseSample } | null {
+    const camera = scene.activeCamera;
+    if (!camera) return null;
+    camera.getViewMatrix();
+    const camWorld = camera.getWorldMatrix();
+    camForwardLocal.set(0, 0, scene.useRightHandedSystem ? -1 : 1);
+    Vector3.TransformNormalToRef(camForwardLocal, camWorld, camForwardScene);
+    Vector3.TransformNormalToRef(camRightLocal, camWorld, camRightScene);
+    Vector3.TransformNormalToRef(camUpLocal, camWorld, camUpScene);
+    if (world) {
+      world.invertToRef(fromScene);
+      Vector3.TransformCoordinatesToRef(camera.globalPosition, fromScene, camPosEcef);
+      Vector3.TransformNormalToRef(camForwardScene, fromScene, camForwardEcef);
+      Vector3.TransformNormalToRef(camRightScene, fromScene, camRightEcef);
+      Vector3.TransformNormalToRef(camUpScene, fromScene, camUpEcef);
+    } else {
+      camPosEcef.copyFrom(camera.globalPosition);
+      camForwardEcef.copyFrom(camForwardScene);
+      camRightEcef.copyFrom(camRightScene);
+      camUpEcef.copyFrom(camUpScene);
+    }
+    if (![camPosEcef.x, camPosEcef.y, camPosEcef.z, camForwardEcef.x, camForwardEcef.y, camForwardEcef.z].every(Number.isFinite)) return null;
+    if (camPosEcef.length() < LEAST_VIEWPOINT_RADIUS_METERS) return null;
+    camForwardEcef.normalize();
+    camRightEcef.normalize();
+    camUpEcef.normalize();
+    const eng = scene.getEngine();
+    const rw = Math.max(1, eng.getRenderWidth() * (camera.viewport?.width || 1));
+    const rh = Math.max(1, eng.getRenderHeight() * (camera.viewport?.height || 1));
+    const aspect = rw / rh;
+    const fov = Number.isFinite(camera.fov) && camera.fov > 0 ? camera.fov : 0.8;
+    const halfTan = Math.tan(fov * 0.5);
+    const tanHalfFovY = camera.fovMode === Camera.FOVMODE_HORIZONTAL_FIXED ? halfTan / aspect : halfTan;
+    const forwardEcef: [number, number, number] = [camForwardEcef.x, camForwardEcef.y, camForwardEcef.z];
+    const rightEcef: [number, number, number] = [camRightEcef.x, camRightEcef.y, camRightEcef.z];
+    const upEcef: [number, number, number] = [camUpEcef.x, camUpEcef.y, camUpEcef.z];
+    return {
+      frustum: { forwardEcef, rightEcef, upEcef, tanHalfFovY, aspect },
+      pose: { forwardEcef, altitudeMeters },
+    };
+  }
 
   let catalogue: StarCatalogue | null = null;
   let catalogueLoading = false;
@@ -625,7 +866,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     mesh.isPickable = false;
     mesh.applyFog = false;
     mesh.rotationQuaternion = Quaternion.Identity();
-    dome = { mesh, material, geometry, positions, colors, key, writtenScale: null };
+    dome = { mesh, material, geometry, positions, colors, key, writtenScale: null, writtenMode: null };
     return dome;
   }
 
@@ -802,11 +1043,14 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     }
     lensFlare ??= createSunLensFlare({ scene, requestRender: options.requestRender, clock, timers });
     const horizonWeight = sunHorizonWeight(illumination.observer.altitudeMeters, Math.sin(illumination.sunElevationDeg / RAD_TO_DEG));
+    const effPipe = environment.exposure.pipeline;
+    const flareOutputMode = effPipe === "hdr-gpu" ? "hdr" : effPipe === "ldr-gpu" ? "ldr" : "clamp";
     lensFlare.update({
       mode, direction: toScene(...illumination.sunDirection), up: toScene(...illumination.observer.up),
       horizonDot: -Math.sin(horizonDipDeg(illumination.observer.altitudeMeters) / RAD_TO_DEG),
       illuminance: illumination.sunIlluminance.map(e => horizonWeight > 0 ? e / horizonWeight : 0) as Rgb,
-      white: environment.whiteLuminance / 2 ** number("renderer.exposureEV"),
+      white: lastOwnsExposureComp ? sceneWhiteLuminance : sceneWhiteLuminance / 2 ** number("renderer.exposureEV"),
+      outputMode: flareOutputMode,
     });
     environment.lensFlare = lensFlare.getState();
   }
@@ -887,7 +1131,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       return;
     }
     if (illumination) {
-      const { ev100 } = resolveSceneExposure(illumination);
+      const ev100 = adaptationState ? adaptationState.evDisplay : resolveSceneExposure(illumination).ev100;
       const lampsEv100 = nightLightsExposure(ev100);
       const visible = nightLightsVisibleAtEv100(mode, nightPhotometry(), number("sky.surface.albedoScale"), lampsEv100, nightLightsVisible);
       if (!visible) {
@@ -939,6 +1183,16 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     lastSunLocal = null;
     lastMoonLocal = null;
     presentedObserver = null;
+    adaptationState = null;
+    lastAdaptationAtMs = -Infinity;
+    lastCameraPose = null;
+    lastPriorPose = null;
+    lastPriorKey = "";
+    latestPriorReading = null;
+    latestGpuReading = null;
+    lastEffectivePipeline = null;
+    lastStarsEv100 = null;
+    activeExposureTelemetry = null;
     cost.computations = 0;
     generation += 1;
     evaluationAbort?.abort(new DOMException("Sky generation retired.", "AbortError"));
@@ -963,6 +1217,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       disposeNightLights,
       disposeLensFlare,
       disposeAerialGpu,
+      disposeExposurePass,
       () => {
         if (ownedBackground && scene.clearColor === ownedBackground && previousBackground) scene.clearColor = previousBackground;
       },
@@ -992,10 +1247,32 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   }
 
   function applyBackground(): void {
-    const compensation = 2 ** number("renderer.exposureEV");
     // Someone else set a background meanwhile, such as a map switch: that is the one to return to.
     if (!backgroundSet || scene.clearColor !== backgroundSet) backgroundBefore = scene.clearColor;
-    backgroundSet = new Color4(encode(backgroundLinear[0] * compensation), encode(backgroundLinear[1] * compensation), encode(backgroundLinear[2] * compensation), 1);
+    const activeGpu = exposurePass?.activeGpuPipeline() ?? null;
+    if (activeGpu === "hdr-gpu") {
+      backgroundSet = new Color4(
+        Math.max(0, backgroundLinear[0]) ** (1 / DISPLAY_GAMMA),
+        Math.max(0, backgroundLinear[1]) ** (1 / DISPLAY_GAMMA),
+        Math.max(0, backgroundLinear[2]) ** (1 / DISPLAY_GAMMA),
+        1,
+      );
+    } else if (activeGpu === "ldr-gpu") {
+      backgroundSet = new Color4(
+        encodeLdrNakaRushton(backgroundLinear[0]) ** (1 / DISPLAY_GAMMA),
+        encodeLdrNakaRushton(backgroundLinear[1]) ** (1 / DISPLAY_GAMMA),
+        encodeLdrNakaRushton(backgroundLinear[2]) ** (1 / DISPLAY_GAMMA),
+        1,
+      );
+    } else {
+      const compensation = 2 ** number("renderer.exposureEV");
+      backgroundSet = new Color4(
+        encode(backgroundLinear[0] * compensation),
+        encode(backgroundLinear[1] * compensation),
+        encode(backgroundLinear[2] * compensation),
+        1,
+      );
+    }
     scene.clearColor = backgroundSet;
   }
 
@@ -1057,11 +1334,25 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   function show(kind: Exclude<SkyModel, "off">): void {
     const state = illumination;
     if (!state || !directLight || !skyLight) return;
-    const { activeMeterPolicy, meterGroundShare, meteredEv100, ev100, exposureHeld, adaptedEv100 } = resolveSceneExposure(state);
-    const lampsEv100 = nightLightsExposure(ev100);
-    const lampsScale = 1 / whiteLuminanceForEv100(lampsEv100);
-    const whiteLuminance = whiteLuminanceForEv100(ev100);
-    const scale = 1 / whiteLuminance;
+    const legacy = resolveSceneExposure(state);
+    const { activeMeterPolicy, meterGroundShare } = legacy;
+    const effectivePipeline = lastEffectivePipeline ?? requestedPipeline();
+    const isLegacy = effectivePipeline === "legacy" || !adaptationState;
+    const evBase = isLegacy ? legacy.ev100 : adaptationState!.evBase;
+    const evDisplay = isLegacy ? legacy.ev100 : adaptationState!.evDisplay;
+    const evTarget = isLegacy ? legacy.ev100 : adaptationState!.evTarget;
+    const meteredEv100 = isLegacy ? legacy.meteredEv100 : activeMeteredEv100;
+    const adaptedEv100 = isLegacy ? legacy.adaptedEv100 : activeAdaptedEv100;
+    const exposureHeld = isLegacy ? legacy.exposureHeld : activeExposureHeld;
+    const ev100 = evDisplay;
+    const lampsEv100 = nightLightsExposure(evDisplay);
+    // Night lights are authored into the scene RT which PostProcess 0 scales by 2^(evBase - evDisplay),
+    // so in GPU pipelines compensate by (evBase - evDisplay) to keep night-lights at exact lampsEv100!
+    const sceneLampsEv100 = lastOwnsExposureComp ? lampsEv100 + (evBase - evDisplay) : lampsEv100;
+    const lampsScale = 1 / whiteLuminanceForEv100(sceneLampsEv100);
+    const whiteLuminance = whiteLuminanceForEv100(evDisplay);
+    sceneWhiteLuminance = whiteLuminanceForEv100(evBase);
+    const scale = 1 / sceneWhiteLuminance;
 
     const up = toScene(...state.observer.up);
     const sun = toScene(...state.sunDirection);
@@ -1141,6 +1432,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         night: lampsActive ? nightLighting(night.mode, imageryReflect(lampsScale), lampsScale, lampTint, switchSine) : null,
         surfaceLit,
         aerial: aerialResolved.aerial,
+        ldrEncode: effectivePipeline === "ldr-gpu",
       };
       options.terrain.setLighting( terrain);
     } else {
@@ -1151,24 +1443,36 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
 
     if (kind === "dome" && dome) {
       const { geometry, positions, colors, mesh } = dome;
-      // The vertices are the geometry's at this scale. A sky shown again for a turned world, as a moving
-      // floating origin turns it each frame while stars are out, would write and upload the same values.
-      if (!Object.is(dome.writtenScale, scale)) {
-        // The standard material holds colour display-encoded, and decodes it before exposure; values above white stay above it.
-        for (let vertex = 0; vertex < geometry.vertexCount; vertex++) {
-          colors[vertex * 4] = (geometry.luminances[vertex * 3] * scale) ** (1 / DISPLAY_GAMMA);
-          colors[vertex * 4 + 1] = (geometry.luminances[vertex * 3 + 1] * scale) ** (1 / DISPLAY_GAMMA);
-          colors[vertex * 4 + 2] = (geometry.luminances[vertex * 3 + 2] * scale) ** (1 / DISPLAY_GAMMA);
+      const desiredMode: "linear" | "ldr" = effectivePipeline === "ldr-gpu" ? "ldr" : "linear";
+      // The vertices are the geometry's at this scale and encoding mode. A sky shown again for a turned world
+      // without an exposure rebase skips re-uploading identical vertex data.
+      if (!Object.is(dome.writtenScale, scale) || dome.writtenMode !== desiredMode) {
+        if (desiredMode === "ldr") {
+          for (let vertex = 0; vertex < geometry.vertexCount; vertex++) {
+            colors[vertex * 4] = encodeLdrNakaRushton(geometry.luminances[vertex * 3] * scale) ** (1 / DISPLAY_GAMMA);
+            colors[vertex * 4 + 1] = encodeLdrNakaRushton(geometry.luminances[vertex * 3 + 1] * scale) ** (1 / DISPLAY_GAMMA);
+            colors[vertex * 4 + 2] = encodeLdrNakaRushton(geometry.luminances[vertex * 3 + 2] * scale) ** (1 / DISPLAY_GAMMA);
+          }
+        } else {
+          // StandardMaterial holds colour display-encoded; in hdr-gpu values > 1 stay unclipped in rgba16float.
+          for (let vertex = 0; vertex < geometry.vertexCount; vertex++) {
+            colors[vertex * 4] = Math.max(0, geometry.luminances[vertex * 3] * scale) ** (1 / DISPLAY_GAMMA);
+            colors[vertex * 4 + 1] = Math.max(0, geometry.luminances[vertex * 3 + 1] * scale) ** (1 / DISPLAY_GAMMA);
+            colors[vertex * 4 + 2] = Math.max(0, geometry.luminances[vertex * 3 + 2] * scale) ** (1 / DISPLAY_GAMMA);
+          }
         }
         for (let index = 0; index < positions.length; index++) positions[index] = geometry.directions[index] * DOME_RADIUS_METERS;
         mesh.updateVerticesData(VertexBuffer.PositionKind, positions, false, false);
         mesh.updateVerticesData(VertexBuffer.ColorKind, colors, false, false);
         dome.writtenScale = scale;
+        dome.writtenMode = desiredMode;
       }
     }
 
-    const starsEv100 = starExposure(state, ev100);
-    showStars(state, 1 / whiteLuminanceForEv100(starsEv100));
+    const starsEv100 = starExposure(state, evDisplay);
+    const sceneStarsEv100 = lastOwnsExposureComp ? starsEv100 + (evBase - evDisplay) : starsEv100;
+    lastStarsEv100 = evDisplay;
+    showStars(state, 1 / whiteLuminanceForEv100(sceneStarsEv100));
 
     backgroundLinear = [(state.skyIlluminance[0] / Math.PI) * scale, (state.skyIlluminance[1] / Math.PI) * scale, (state.skyIlluminance[2] / Math.PI) * scale];
     applyBackground();
@@ -1195,6 +1499,24 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       nightLights: night,
       lensFlare: lensFlare?.getState() ?? offFlare,
       aerialPerspective: aerialResolved.status,
+      exposure: activeExposureTelemetry ?? {
+        requestedPipeline: requestedPipeline(),
+        pipeline: effectivePipeline,
+        preset: exposurePreset(),
+        toneOperator: toneOperator(),
+        meterPattern: meterPattern(),
+        evBase,
+        evDisplay,
+        evTarget,
+        meteredEv100,
+        keyEv100: meteredEv100,
+        highlightEv100: meteredEv100,
+        priorEv100: latestPriorReading?.meteredEv100 ?? null,
+        activeShare: 1,
+        settled: isLegacy ? true : (adaptationState?.settled ?? true),
+        ownsExposureCompensation: lastOwnsExposureComp,
+        cost: exposurePass?.getCost() ?? { ...EMPTY_EXPOSURE_COST },
+      },
       cost: { ...cost },
     };
     for (const listener of [...listeners]) listener(environment);
@@ -1366,11 +1688,11 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         }
       },
     });
-    const white = environment.whiteLuminance;
+    const white = sceneWhiteLuminance;
     if (probe.request(position, toScene(...place.up), {
       sizePx: number("sky.groundLight.probeSize"),
       fieldOfViewDeg: number("sky.groundLight.probeFieldOfView"),
-    }, 2 ** number("renderer.exposureEV"))) {
+    }, lastOwnsExposureComp ? 1 : 2 ** number("renderer.exposureEV"))) {
       lastProbeAt = at;
       probeWhite = white;
     }
@@ -1489,6 +1811,183 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       evaluate = false;
       present = true;
     }
+    // Stage 1-4 photometric exposure pipeline (or Legacy A/B bypass).
+    let needsExposureRender = false;
+    if (illumination) {
+      const reqPipe = requestedPipeline();
+      const preEvBase = adaptationState?.evBase ?? resolveSceneExposure(illumination).ev100;
+      const preEvDisplay = adaptationState?.evDisplay ?? preEvBase;
+      const effectivePipe = syncExposurePass(true, preEvBase, preEvDisplay);
+      const pipeChanged = lastEffectivePipeline !== effectivePipe;
+      lastEffectivePipeline = effectivePipe;
+
+      if (effectivePipe === "legacy") {
+        if (pipeChanged) {
+          adaptationState = null;
+          latestGpuReading = null;
+          latestPriorReading = null;
+          activeExposureTelemetry = null;
+          present = true;
+        }
+        const leg = resolveSceneExposure(illumination);
+        activeMeteredEv100 = leg.meteredEv100;
+        activeAdaptedEv100 = leg.adaptedEv100;
+        activeExposureHeld = leg.exposureHeld;
+        activeExposureTelemetry = {
+          requestedPipeline: reqPipe,
+          pipeline: "legacy",
+          preset: exposurePreset(),
+          toneOperator: "linear",
+          meterPattern: meterPattern(),
+          evBase: leg.ev100,
+          evDisplay: leg.ev100,
+          evTarget: leg.ev100,
+          meteredEv100: leg.meteredEv100,
+          keyEv100: leg.meteredEv100,
+          highlightEv100: leg.meteredEv100,
+          priorEv100: null,
+          activeShare: 1,
+          settled: true,
+          ownsExposureCompensation: false,
+          cost: { ...EMPTY_EXPOSURE_COST },
+        };
+      } else {
+        const frustumInfo = cameraFrustum(world, observer.altitudeMeters);
+        const teleported = !adaptationState
+          || pipeChanged
+          || snapExposureNext
+          || (frustumInfo !== null && isCameraTeleport(lastCameraPose, frustumInfo.pose));
+        if (teleported) {
+          poseEpoch += 1;
+          latestGpuReading = null;
+          exposurePass?.invalidateThrottle();
+        }
+        const poseMoved = !lastPriorPose
+          || !frustumInfo
+          || (lastPriorPose.forwardEcef[0] * frustumInfo.pose.forwardEcef[0]
+            + lastPriorPose.forwardEcef[1] * frustumInfo.pose.forwardEcef[1]
+            + lastPriorPose.forwardEcef[2] * frustumInfo.pose.forwardEcef[2]) < 0.9998
+          || Math.abs(lastPriorPose.altitudeMeters - frustumInfo.pose.altitudeMeters) > Math.max(50, lastPriorPose.altitudeMeters * 0.02);
+        const pattern = meterPattern();
+        const headroom = readNumber("sky.exposure.highlightHeadroom", 3.8);
+        const priorKey = `${illumination.utcMs}|${pattern}|${headroom.toFixed(2)}|${atmosphereKey}`;
+        if (atmosphere && groundTable && frustumInfo
+          && (!latestPriorReading || teleported || priorKey !== lastPriorKey || (effectivePipe === "analytical" && poseMoved))) {
+          latestPriorReading = evaluateAnalyticalFrustumPrior({
+            atmosphere,
+            groundLightTable: groundTable,
+            illumination,
+            frustum: frustumInfo.frustum,
+            meterPattern: pattern,
+            highlightHeadroom: headroom,
+          });
+          lastPriorPose = frustumInfo.pose;
+          lastPriorKey = priorKey;
+        }
+        if (frustumInfo) lastCameraPose = frustumInfo.pose;
+
+        const useGpu = (effectivePipe === "hdr-gpu" || effectivePipe === "ldr-gpu")
+          && latestGpuReading !== null
+          && latestGpuReading.poseEpoch === poseEpoch
+          && latestGpuReading.pattern === pattern
+          && Math.abs(latestGpuReading.headroom - headroom) < 1e-4;
+        const activeReading: HistogramMeterResult = useGpu
+          ? latestGpuReading!
+          : latestPriorReading ?? (() => {
+              const legEv = resolveSceneExposure(illumination).meteredEv100;
+              return { meteredEv100: legEv, keyEv100: legEv, highlightEv100: legEv, activeShare: 1, totalWeight: 1 };
+            })();
+
+        const isFixed = settings.get("sky.exposure.mode") === "fixed";
+        let evTarget: number;
+        if (isFixed) {
+          evTarget = number("sky.exposure.ev100");
+          activeMeteredEv100 = activeReading.meteredEv100;
+          activeAdaptedEv100 = activeReading.meteredEv100;
+          activeExposureHeld = null;
+        } else {
+          const alpha = Math.min(1, Math.max(0, readNumber("sky.exposure.adaptation", 0.75)));
+          const range = meterRangeValue();
+          const low = Math.min(range.min, range.max);
+          const high = Math.max(range.min, range.max);
+          const rawAdapted = activeReading.meteredEv100 >= EV_REF
+            ? activeReading.meteredEv100
+            : EV_REF - alpha * (EV_REF - activeReading.meteredEv100);
+          evTarget = adaptExposureTarget(activeReading.meteredEv100, alpha, range);
+          activeMeteredEv100 = activeReading.meteredEv100;
+          activeAdaptedEv100 = rawAdapted;
+          activeExposureHeld = rawAdapted < low ? "dark" : rawAdapted > high ? "bright" : null;
+        }
+
+        const nowMs = clock();
+        const dtSec = lastAdaptationAtMs > -Infinity ? Math.min(0.25, Math.max(0, (nowMs - lastAdaptationAtMs) / 1000)) : 0;
+        lastAdaptationAtMs = nowMs;
+        if (!adaptationState) adaptationState = createAdaptationState(evTarget);
+        const prevEvDisplay = adaptationState.evDisplay;
+        const step = stepAdaptation(adaptationState, {
+          evTarget,
+          dtSec,
+          tauUpSec: readNumber("sky.exposure.adaptUpSec", 0.35),
+          tauDownSec: readNumber("sky.exposure.adaptDownSec", 1.8),
+          instantSnap: teleported || isFixed,
+          syncBaseImmediate: effectivePipe === "analytical",
+        });
+        adaptationState = step.state;
+        snapExposureNext = false;
+
+        if (effectivePipe === "analytical") {
+          adaptationState.evBase = adaptationState.evDisplay;
+          if (Math.abs(adaptationState.evDisplay - prevEvDisplay) > 1e-4 || pipeChanged || teleported) {
+            present = true;
+          }
+        } else if (step.rebased || pipeChanged || teleported) {
+          present = true;
+        }
+
+        syncExposurePass(true, adaptationState.evBase, adaptationState.evDisplay);
+
+        activeExposureTelemetry = {
+          requestedPipeline: reqPipe,
+          pipeline: effectivePipe,
+          preset: exposurePreset(),
+          toneOperator: toneOperator(),
+          meterPattern: pattern,
+          evBase: adaptationState.evBase,
+          evDisplay: adaptationState.evDisplay,
+          evTarget: adaptationState.evTarget,
+          meteredEv100: activeMeteredEv100,
+          keyEv100: activeReading.keyEv100,
+          highlightEv100: activeReading.highlightEv100,
+          priorEv100: latestPriorReading?.meteredEv100 ?? null,
+          activeShare: activeReading.activeShare,
+          settled: adaptationState.settled,
+          ownsExposureCompensation: lastOwnsExposureComp,
+          cost: exposurePass?.getCost() ?? { ...EMPTY_EXPOSURE_COST },
+        };
+
+        // Fast 60 fps display adaptation path without re-uploading dome or terrain uniforms.
+        if (!present && environment && Math.abs(adaptationState.evDisplay - prevEvDisplay) > 1e-4) {
+          environment.ev100 = adaptationState.evDisplay;
+          environment.whiteLuminance = whiteLuminanceForEv100(adaptationState.evDisplay);
+          environment.meteredEv100 = activeMeteredEv100;
+          environment.adaptedEv100 = activeAdaptedEv100;
+          environment.exposureHeld = activeExposureHeld;
+          environment.exposure = activeExposureTelemetry;
+          if (lastStarsEv100 === null || Math.abs(adaptationState.evDisplay - lastStarsEv100) > 0.05 || adaptationState.settled) {
+            const starsEv100 = starExposure(illumination, adaptationState.evDisplay);
+            const sceneStarsEv100 = lastOwnsExposureComp ? starsEv100 + (adaptationState.evBase - adaptationState.evDisplay) : starsEv100;
+            lastStarsEv100 = adaptationState.evDisplay;
+            environment.starEv100 = starsEv100;
+            showStars(illumination, 1 / whiteLuminanceForEv100(sceneStarsEv100));
+          }
+          for (const listener of [...listeners]) listener(environment);
+        } else if (!present && environment) {
+          environment.exposure = activeExposureTelemetry;
+        }
+
+        if (!adaptationState.settled) needsExposureRender = true;
+      }
+    }
     // A new field of view or render height changes the stars' squares.
     if (stars && starPixelAngleChanged(starPixelAngle, pixelAngle())) present = true;
     if (stars && starWorld !== starWorldTransform()) present = true;
@@ -1512,6 +2011,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     measureGroundLight();
     updateLensFlare(kind);
     scheduleClock();
+    if (needsExposureRender) options.requestRender();
   }
 
   function updateAerialView(observer: SkyObserver, sunEcef: readonly [number, number, number], world: Matrix | null): void {
@@ -1612,29 +2112,44 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
 
   const stopWatching = settings.subscribe(changed => {
     if (disposed) return;
+    syncExposurePresetChange(settings, changed, presetSyncGuard);
     let wanted = false;
     for (const id of EVALUATED_IDS) if (changed.has(id)) { evaluate = true; wanted = true; }
     for (const id of PRESENTED_IDS) if (changed.has(id)) { present = true; wanted = true; }
     for (const id of NIGHT_LOADING_IDS) if (changed.has(id) && nightLights) wanted = true;
     if (changed.has("sky.time.mode") || changed.has("sky.update.sunAngle") || changed.has("sky.model")) stopTimer();
     if (changed.has("sky.moon.mode")) lunar = null;
+    if (changed.has("sky.exposure.pipeline") || changed.has("sky.exposure.preset")) {
+      snapExposureNext = true;
+      latestGpuReading = null;
+      exposurePass?.invalidateThrottle();
+    }
+    if (changed.has("sky.exposure.meterPattern") || changed.has("sky.exposure.highlightHeadroom")) {
+      latestGpuReading = null;
+      exposurePass?.invalidateThrottle();
+    }
     // With the model off, only turning it on is seen; the frame asked for does the work.
     if (wanted && (model() !== "off" || lighting || environment)) options.requestRender();
   });
 
   return {
     update,
-    getEnvironment: () => environment && ({ ...environment, lensFlare: lensFlare?.getState() ?? environment.lensFlare }),
+    getEnvironment: () => environment && ({
+      ...environment,
+      lensFlare: lensFlare?.getState() ?? environment.lensFlare,
+      exposure: { ...environment.exposure, cost: exposurePass?.getCost() ?? environment.exposure.cost },
+    }),
     subscribe(listener) {
       if (disposed) return () => undefined;
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
     isLighting: () => lighting,
+    ownsExposureCompensation: () => lastOwnsExposureComp,
     setGroundLights(lights) {
       if (disposed) return;
       groundLights = lights.slice(0, 4);
-      if (environment) applyGroundLights(1 / environment.whiteLuminance);
+      if (environment) applyGroundLights(1 / sceneWhiteLuminance);
       else options.terrain.setLocalLights( []);
     },
     setGroundLightReceiver(next) {
@@ -1667,6 +2182,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         () => usedEvaluator?.dispose(),
         () => turnOff(false),
         stopWatching,
+        () => { engineForLoss.onContextLostObservable.remove(contextLostObserver); },
+        () => { engineForLoss.onContextRestoredObservable.remove(contextRestoredObserver); },
         () => { listeners.clear(); },
         () => options.terrain.setLocalLights([]),
         () => settings.setNote("sky.time.date", null),

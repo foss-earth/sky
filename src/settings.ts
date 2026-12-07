@@ -1,4 +1,15 @@
-import type { ParameterSpec } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec, ParameterValue, SettingsRegistry } from "@g-ai/3d-ui/settings";
+import { isNumberRange } from "@g-ai/3d-ui/settings";
+import {
+  EXPOSURE_PRESETS,
+  matchExposurePreset,
+  type ExposureMode,
+  type ExposurePipeline,
+  type ExposurePresetId,
+  type MeterPattern,
+  type NamedExposurePresetId,
+  type ToneOperator,
+} from "./exposure/exposureModel.js";
 
 export const SKY_TAB = "sky";
 /** The Earth tab: surface and street lighting controls. */
@@ -23,6 +34,99 @@ const LUMINANCE = { id: "cd/m2", text: "cd/m²" } as const;
 const KILOMETRES = { id: "km", text: "km" } as const;
 const RADIANCE = { id: "nW/(cm2 sr)", text: "nW/(cm² sr)" } as const;
 const LUX = { id: "lx", text: "lx" } as const;
+const HERTZ = { id: "Hz", text: "Hz" } as const;
+
+/** Parameter IDs controlled by a named `sky.exposure.preset` bundle. */
+export const EXPOSURE_PRESET_BUNDLE_IDS = [
+  "sky.exposure.mode",
+  "sky.exposure.toneOperator",
+  "sky.exposure.meterPattern",
+  "sky.exposure.adaptation",
+  "sky.exposure.adaptUpSec",
+  "sky.exposure.adaptDownSec",
+  "sky.exposure.meterRange",
+  "sky.exposure.highlightHeadroom",
+  "sky.exposure.nakaExponent",
+  "sky.exposure.scotopicStrength",
+] as const;
+
+const isNamedExposurePreset = (value: unknown): value is NamedExposurePresetId =>
+  typeof value === "string" && Object.prototype.hasOwnProperty.call(EXPOSURE_PRESETS, value);
+
+/**
+ * Synchronizes `sky.exposure.preset` with its 10 exposure/tone-mapping bundle
+ * parameters. Choosing a named preset writes its bundle; editing any bundle
+ * parameter independently updates `sky.exposure.preset` to the matching preset
+ * or `"custom"`. Changing `sky.exposure.pipeline` never alters the preset so
+ * pipelines can be A/B tested on the exact same look.
+ */
+/**
+ * Processes one settings change set for `sky.exposure.preset` synchronization
+ * without adding a separate subscription on `settings`.
+ */
+export function syncExposurePresetChange(
+  settings: SettingsRegistry,
+  changed: ReadonlySet<string>,
+  guard: { syncing: boolean },
+): void {
+  if (guard.syncing) return;
+  if (!settings.has("sky.exposure.preset")) return;
+  guard.syncing = true;
+  try {
+    if (changed.has("sky.exposure.preset")) {
+      const presetId = settings.get("sky.exposure.preset");
+      if (isNamedExposurePreset(presetId)) {
+        const bundle = EXPOSURE_PRESETS[presetId];
+        const pairs: ReadonlyArray<readonly [string, ParameterValue]> = [
+          ["sky.exposure.mode", bundle.mode],
+          ["sky.exposure.toneOperator", bundle.toneOperator],
+          ["sky.exposure.meterPattern", bundle.meterPattern],
+          ["sky.exposure.adaptation", bundle.adaptation],
+          ["sky.exposure.adaptUpSec", bundle.adaptUpSec],
+          ["sky.exposure.adaptDownSec", bundle.adaptDownSec],
+          ["sky.exposure.meterRange", { min: bundle.meterRange.min, max: bundle.meterRange.max }],
+          ["sky.exposure.highlightHeadroom", bundle.highlightHeadroom],
+          ["sky.exposure.nakaExponent", bundle.nakaExponent],
+          ["sky.exposure.scotopicStrength", bundle.scotopicStrength],
+        ];
+        for (const [id, value] of pairs) {
+          if (settings.has(id)) settings.set(id, value);
+        }
+      }
+      return;
+    }
+    let bundleChanged = false;
+    for (const id of EXPOSURE_PRESET_BUNDLE_IDS) {
+      if (changed.has(id)) { bundleChanged = true; break; }
+    }
+    if (!bundleChanged) return;
+    const rangeVal = settings.has("sky.exposure.meterRange") ? settings.get("sky.exposure.meterRange") : null;
+    const matched: ExposurePresetId = matchExposurePreset({
+      mode: (settings.has("sky.exposure.mode") && settings.get("sky.exposure.mode") === "fixed" ? "fixed" : "metered") as ExposureMode,
+      toneOperator: (settings.has("sky.exposure.toneOperator") ? settings.get("sky.exposure.toneOperator") : "naka-rushton") as ToneOperator,
+      meterPattern: (settings.has("sky.exposure.meterPattern") ? settings.get("sky.exposure.meterPattern") : "fovea") as MeterPattern,
+      adaptation: settings.has("sky.exposure.adaptation") ? settings.get<number>("sky.exposure.adaptation") : 0.75,
+      adaptUpSec: settings.has("sky.exposure.adaptUpSec") ? settings.get<number>("sky.exposure.adaptUpSec") : 0.35,
+      adaptDownSec: settings.has("sky.exposure.adaptDownSec") ? settings.get<number>("sky.exposure.adaptDownSec") : 1.8,
+      meterRange: isNumberRange(rangeVal) ? { min: rangeVal.min, max: rangeVal.max } : { min: 0.5, max: 16.5 },
+      highlightHeadroom: settings.has("sky.exposure.highlightHeadroom") ? settings.get<number>("sky.exposure.highlightHeadroom") : 3.8,
+      nakaExponent: settings.has("sky.exposure.nakaExponent") ? settings.get<number>("sky.exposure.nakaExponent") : 0.85,
+      scotopicStrength: settings.has("sky.exposure.scotopicStrength") ? settings.get<number>("sky.exposure.scotopicStrength") : 0.35,
+    });
+    if (settings.get("sky.exposure.preset") !== matched) {
+      settings.set("sky.exposure.preset", matched);
+    }
+  } finally {
+    guard.syncing = false;
+  }
+}
+
+export function bindExposurePresetSync(settings: SettingsRegistry): () => void {
+  const guard = { syncing: false };
+  return settings.subscribe(changed => syncExposurePresetChange(settings, changed, guard));
+}
+
+export type { ExposurePipeline, ExposurePresetId, ToneOperator, MeterPattern };
 const SOURCE = "src/engine/babylon/createSkyRuntime.ts";
 const NIGHT_LIGHTS_SOURCE = "src/engine/babylon/createNightLights.ts";
 const whenFixedTime = { id: "sky.time.mode", value: "fixed" } as const;
@@ -712,9 +816,84 @@ export const SKY_PARAMETERS: readonly ParameterSpec[] = [
     source: NIGHT_LIGHTS_SOURCE,
   },
   {
+    id: "sky.exposure.preset",
+    label: "Exposure preset",
+    description: "One-click camera or human-vision exposure and tone-mapping profile. Sets mode, tone operator, metering pattern, adaptation speed, highlight headroom, and range together; editing any individual parameter switches this to Custom. Changing the exposure pipeline never alters the preset so pipelines can be A/B tested on the same look.",
+    unit: "none",
+    kind: "choice",
+    choices: [
+      { id: "human-eye", label: "Human Eye", description: "Foveal metering, perceptual Naka-Rushton tone curve, Purkinje scotopic night shift, and asymmetric bright/dark adaptation." },
+      { id: "digital-camera", label: "Digital Camera (Auto)", description: "Matrix metering, Troy Sobotka AgX filmic tone curve, full 1.0 auto-exposure adaptation, and brisk AE speed." },
+      { id: "manual-camera", label: "Digital Camera (Manual)", description: "Fixed manual EV100 exposure with AgX filmic tone mapping and zero automatic exposure drift." },
+      { id: "cartographic", label: "Cartographic / Map", description: "Khronos PBR Neutral tone curve preserving map mid-tone hue and saturation with gentle highlight compression." },
+      { id: "linear", label: "Photometric / Linear", description: "Average metering, instant adaptation, and linear hard-clip output for strict photometric measurement." },
+      { id: "custom", label: "Custom", description: "One or more exposure parameters differ from the named presets." },
+    ],
+    default: "human-eye",
+    defaultReason: "Matches human mesopic/photopic adaptation from ground through orbit while compressing solar and limb highlights smoothly without blowing out.",
+    home: { tab: SKY_TAB, section: "exposure", level: "main" },
+    appliesLive: true,
+    source: SOURCE,
+  },
+  {
+    id: "sky.exposure.pipeline",
+    label: "Exposure pipeline",
+    description: "Which metering and tone-mapping path renders the frame. Switch live on the same camera pose to A/B test WebGPU HDR, 8-bit LDR, zero-RT analytical, and the original Legacy incident meter.",
+    unit: "none",
+    kind: "choice",
+    choices: [
+      { id: "hdr-gpu", label: "WebGPU HDR (FP16)", description: "Default on WebGPU: rgba16float render target, 4,096-tap compute luminance histogram, and full HDR perceptual tone mapping." },
+      { id: "ldr-gpu", label: "WebGPU LDR (8-bit)", description: "Half-VRAM 8-bit render target using invertible Naka-Rushton encoding, 4,096-tap compute histogram, and tone mapping." },
+      { id: "analytical", label: "Analytical (No RT)", description: "Zero extra render target: 25-ray frustum photometric prior with smooth exposure adaptation and direct swapchain output." },
+      { id: "legacy", label: "Legacy (Incident)", description: "Original altitude-based incident-light meter with linear hard-clip output and zero extra render target, for direct A/B comparison." },
+    ],
+    default: "hdr-gpu",
+    defaultReason: "Full WebGPU HDR histogram metering and perceptual tone mapping by default; falls back gracefully to Analytical when WebGPU is unavailable, while keeping Legacy one click away for A/B testing.",
+    home: { tab: SKY_TAB, section: "exposure", level: "main" },
+    appliesLive: true,
+    source: SOURCE,
+  },
+  {
+    id: "sky.exposure.toneOperator",
+    label: "Tone mapping",
+    description: "How high-dynamic-range scene luminance maps into display sRGB in GPU exposure pipelines. Naka-Rushton models retinal cone/rod adaptation; AgX gives cinematic highlight rolloff; PBR Neutral preserves map mid-tone fidelity; Linear hard-clips at white.",
+    unit: "none",
+    kind: "choice",
+    choices: [
+      { id: "naka-rushton", label: "Naka-Rushton (Perceptual)", description: "Biological cone response with smooth highlight desaturation and optional Purkinje scotopic night shift." },
+      { id: "agx", label: "AgX (Filmic)", description: "Troy Sobotka AgX inset/outset filmic curve with clean chromatic highlight desaturation." },
+      { id: "pbr-neutral", label: "Khronos PBR Neutral", description: "1:1 linear mid-tones up to 0.76 with smooth shoulder compression, ideal for maps and cartography." },
+      { id: "linear", label: "Linear (Hard Clip)", description: "Direct linear clamp at display white without shoulder compression." },
+    ],
+    default: "naka-rushton",
+    defaultReason: "Matches the Human Eye preset with wide latitude across sunlit limb, terrain, and dark night ground.",
+    home: { tab: SKY_TAB, section: "exposure", level: "main" },
+    appliesLive: true,
+    source: "src/babylon/exposureShaders.ts",
+  },
+  {
+    id: "sky.exposure.meterPattern",
+    label: "Meter pattern",
+    description: "Spatial weighting across the camera frustum when computing key luminance. Foveal weights the centre strongly as the eye does; Matrix balances centre and periphery; Spot meters the central 20%; Average weights the whole frame equally.",
+    unit: "none",
+    kind: "choice",
+    choices: [
+      { id: "fovea", label: "Foveal (Eye)", description: "Strong central foveal weighting with gentle peripheral context." },
+      { id: "matrix", label: "Matrix (Evaluative)", description: "Broad center-weighted evaluative metering suited to cameras and maps." },
+      { id: "spot", label: "Spot (20%)", description: "Meters strictly inside the central 20% diameter circle." },
+      { id: "average", label: "Average", description: "Uniform weighting across all active frustum samples." },
+    ],
+    default: "fovea",
+    defaultReason: "Follows what the viewer looks at in the centre of the frame while ignoring off-axis glare.",
+    home: { tab: SKY_TAB, section: "exposure", level: "main" },
+    visibleWhen: { id: "sky.exposure.mode", value: "metered" },
+    appliesLive: true,
+    source: "src/exposure/exposureModel.ts",
+  },
+  {
     id: "sky.exposure.mode",
     label: "Exposure",
-    description: "How the scene's luminance becomes the display's brightness under a sky model. Metered reads the light falling at the viewpoint, as an incident-light meter does, and follows it within the range below. Fixed holds one exposure, for comparing pictures. Neither changes any source's luminance.",
+    description: "How the scene's luminance becomes the display's brightness under a sky model. Metered reads the visible frustum (or incident light in Legacy mode) and adapts within the range below. Fixed holds one manual EV100 exposure, for comparing pictures.",
     unit: "none",
     kind: "choice",
     choices: [
@@ -722,7 +901,7 @@ export const SKY_PARAMETERS: readonly ParameterSpec[] = [
       { id: "fixed", label: "Fixed" },
     ],
     default: "metered",
-    defaultReason: "A scene that reads at noon and at dusk without a setting being touched. It has no effect while the sky model is off.",
+    defaultReason: "A scene that reads from surface to deep space without a setting being touched. It has no effect while the sky model is off.",
     home: { tab: SKY_TAB, section: "exposure", level: "main" },
     appliesLive: true,
     source: SOURCE,
@@ -735,8 +914,8 @@ export const SKY_PARAMETERS: readonly ParameterSpec[] = [
     kind: "range",
     bounds: () => ({ min: -12, max: 20 }),
     step: 0.1,
-    default: { min: 1, max: 16 },
-    defaultReason: "From 5 lux, where civil twilight ends, to beyond full sunlight. At the lower end white is 2.4 cd/m², so a dull red glow shows while unlit ground stays black.",
+    default: { min: 0.5, max: 16.5 },
+    defaultReason: "Spans deep twilight and moonlit terrain (EV 0.5) up to sunlit orbital clouds and limb (EV 16.5) for the Human Eye preset.",
     home: { tab: SKY_TAB, section: "exposure", level: "main" },
     visibleWhen: { id: "sky.exposure.mode", value: "metered" },
     appliesLive: true,
@@ -745,22 +924,112 @@ export const SKY_PARAMETERS: readonly ParameterSpec[] = [
   {
     id: "sky.exposure.adaptation",
     label: "Adaptation",
-    description: "How far the metered exposure follows the light down from that of a high Sun, in stops of exposure for each stop of light. One follows it all the way, as a camera does, so dusk looks as bright as noon and its sky glares; less leaves dusk and night darker than day, as eyes see them. The metered range still bounds it.",
+    description: "How far the metered exposure follows the light down from daylight, in stops of exposure for each stop of light. One follows it all the way as a camera does; less leaves dusk and night naturally darker than day, as eyes perceive them.",
     unit: "ratio",
     kind: "number",
     bounds: () => ({ min: 0, max: 1 }),
     step: 0.01,
     default: 0.75,
-    defaultReason: "At sunset the ground shows at a third of its noon brightness and the glow is not blown out; a full Moon still shows its landscape at the range's lower end.",
+    defaultReason: "At sunset the ground shows naturally darker than noon while preserving readable shadow detail; a full Moon still reads cleanly at the range's lower end.",
     home: { tab: SKY_TAB, section: "exposure", level: "main" },
     visibleWhen: { id: "sky.exposure.mode", value: "metered" },
     appliesLive: true,
     source: SOURCE,
   },
   {
+    id: "sky.exposure.adaptUpSec",
+    label: "Brightening adapt time",
+    description: "Exponential time constant for adapting toward brighter scenes (turning toward sunlight or emerging from night). Zero snaps immediately.",
+    unit: "s",
+    kind: "number",
+    bounds: () => ({ min: 0, max: 5 }),
+    step: 0.05,
+    default: 0.35,
+    defaultReason: "Matches rapid photopic pupil constriction and cone light adaptation without jarring flicker.",
+    home: { tab: SKY_TAB, section: "exposure", level: "all" },
+    visibleWhen: { id: "sky.exposure.mode", value: "metered" },
+    appliesLive: true,
+    source: "src/exposure/exposureModel.ts",
+  },
+  {
+    id: "sky.exposure.adaptDownSec",
+    label: "Darkening adapt time",
+    description: "Exponential time constant for adapting toward darker scenes (entering night or turning away from the Sun). Slower than brightening to model human dark adaptation. Zero snaps immediately.",
+    unit: "s",
+    kind: "number",
+    bounds: () => ({ min: 0, max: 10 }),
+    step: 0.05,
+    default: 1.8,
+    defaultReason: "Conveys the tactile feeling of eyes adjusting to twilight and night while settling comfortably within a few seconds.",
+    home: { tab: SKY_TAB, section: "exposure", level: "all" },
+    visibleWhen: { id: "sky.exposure.mode", value: "metered" },
+    appliesLive: true,
+    source: "src/exposure/exposureModel.ts",
+  },
+  {
+    id: "sky.exposure.highlightHeadroom",
+    label: "Highlight headroom",
+    description: "Maximum stops allowed above the key exposure before the highlight protector pulls exposure up to preserve bright clouds, sunlit snow, or Earth's atmospheric limb.",
+    unit: EV,
+    kind: "number",
+    bounds: () => ({ min: 0.5, max: 6.0 }),
+    step: 0.1,
+    default: 3.8,
+    defaultReason: "Allows bright sunlit atmospheric limbs and specular glints to sit comfortably in the Naka-Rushton highlight shoulder without crushing mid-tones.",
+    home: { tab: SKY_TAB, section: "exposure", level: "all" },
+    visibleWhen: { id: "sky.exposure.mode", value: "metered" },
+    appliesLive: true,
+    source: "src/exposure/exposureModel.ts",
+  },
+  {
+    id: "sky.exposure.nakaExponent",
+    label: "Naka-Rushton contrast",
+    description: "Exponent n of the biological Naka-Rushton tone curve L^n / (L^n + σ^n). Lower values expand latitude with gentler contrast; higher values steepen mid-tone contrast.",
+    unit: "none",
+    kind: "number",
+    bounds: () => ({ min: 0.5, max: 1.3 }),
+    step: 0.05,
+    default: 0.85,
+    defaultReason: "Photopic retinal response exponent balancing crisp ground contrast with broad highlight latitude.",
+    home: { tab: SKY_TAB, section: "exposure", level: "all" },
+    visibleWhen: { id: "sky.exposure.toneOperator", value: "naka-rushton" },
+    appliesLive: true,
+    source: "src/babylon/exposureShaders.ts",
+  },
+  {
+    id: "sky.exposure.scotopicStrength",
+    label: "Purkinje night shift",
+    description: "Strength of mesopic/scotopic rod vision below 0.1 cd/m² in Naka-Rushton tone mapping: desaturates dim scenes toward cool blue-green moonlight hues as human rods take over.",
+    unit: "fraction",
+    kind: "number",
+    bounds: () => ({ min: 0, max: 1 }),
+    step: 0.05,
+    default: 0.35,
+    defaultReason: "Subtle natural silver-blue moonlight shift at night without obscuring warm city lights or stars.",
+    home: { tab: SKY_TAB, section: "exposure", level: "all" },
+    visibleWhen: { id: "sky.exposure.toneOperator", value: "naka-rushton" },
+    appliesLive: true,
+    source: "src/babylon/exposureShaders.ts",
+  },
+  {
+    id: "sky.exposure.meterHz",
+    label: "GPU meter rate",
+    description: "Maximum frequency at which the WebGPU compute histogram meters rendered frames. Higher rates respond faster to rapid pans; idle frames never dispatch.",
+    unit: HERTZ,
+    kind: "number",
+    bounds: () => ({ min: 0.5, max: 15 }),
+    step: 0.5,
+    default: 3,
+    defaultReason: "Three histogram dispatches per second keeps GPU cost under 0.05 ms while feeding smooth 60 fps display adaptation.",
+    home: { tab: SKY_TAB, section: "exposure", level: "all" },
+    visibleWhen: { id: "sky.exposure.mode", value: "metered" },
+    appliesLive: true,
+    source: "src/babylon/createExposurePass.ts",
+  },
+  {
     id: "sky.exposure.meterPolicy",
-    label: "Exposure meter reference",
-    description: "Where low-altitude metered exposure reads. At the viewpoint meters the light falling at the camera, which brightens as the camera climbs through the air. Surface reference meters the incident sunlight and sky light at zero ellipsoid height directly below the viewpoint, keeping ground brightness steady during climbs and descents while retaining the orbital ground blend above.",
+    label: "Legacy meter reference",
+    description: "Used in Legacy pipeline only: where low-altitude incident metered exposure reads. At the viewpoint meters the light falling at the camera; Surface reference meters incident sunlight and sky light at zero ellipsoid height directly below.",
     unit: "none",
     kind: "choice",
     choices: [
@@ -768,24 +1037,24 @@ export const SKY_PARAMETERS: readonly ParameterSpec[] = [
       { id: "terrestrial", label: "Surface reference", description: "Meters incident light at zero ellipsoid height below the viewpoint so ground brightness stays steady with altitude." },
     ],
     default: "viewpoint",
-    defaultReason: "Preserves FOSS Earth globe metering while allowing flight applications to select the stable terrestrial surface reference.",
+    defaultReason: "Preserves original FOSS Earth globe metering in Legacy A/B mode while allowing flight applications to select the terrestrial surface reference.",
     home: { tab: SKY_TAB, section: "exposure", level: "all" },
-    visibleWhen: { id: "sky.exposure.mode", value: "metered" },
+    visibleWhen: { id: "sky.exposure.pipeline", value: "legacy" },
     appliesLive: true,
     source: SOURCE,
   },
   {
     id: "sky.exposure.groundMeterAltitude",
-    label: "Meter the ground below from",
-    description: "Near the ground the meter reads the light falling at the viewpoint, which is the light on the scene. High above it the two part: the viewpoint stays in sunlight until the Sun is as far below the ground's horizon as the horizon dips, 20° at 400 km, long after the lamps below have come on, and an exposure for that sunlight shows the night below as black. Between these two heights the reading moves in stops from the low-altitude reference to the light on the ground. Above the atmosphere, the ground reading gradually widens to an average of the visible globe and leaves headroom for its sunlit atmospheric rim. Two equal heights make a step at that height.",
+    label: "Legacy ground blend altitude",
+    description: "Used in Legacy pipeline only: altitude band over which the incident meter blends in stops from the low-altitude reference to the light on the ground below.",
     unit: KILOMETRES,
     kind: "range",
     bounds: () => ({ min: 0, max: 200 }),
     step: 1,
     default: { min: 20, max: 100 },
-    defaultReason: "Below 20 km the horizon dips less than the 5° the Sun sinks before lamps come on, and an aircraft and its cockpit are lit as the viewpoint is, so a flight is metered as before. From 100 km, where space is taken to begin, the planet is a subject seen from afar.",
-    home: { tab: SKY_TAB, section: "exposure", level: "main" },
-    visibleWhen: { id: "sky.exposure.mode", value: "metered" },
+    defaultReason: "Preserves original FOSS Earth altitude blend in Legacy A/B mode.",
+    home: { tab: SKY_TAB, section: "exposure", level: "all" },
+    visibleWhen: { id: "sky.exposure.pipeline", value: "legacy" },
     appliesLive: true,
     source: SOURCE,
   },
@@ -817,7 +1086,7 @@ export const SKY_PARAMETERS: readonly ParameterSpec[] = [
   {
     id: "renderer.exposureEV",
     label: "Exposure compensation",
-    description: "Brightens or darkens everything drawn through the shared image processing by a factor of two for each EV, after any sky model's exposure. It is relative: with the sky model off it is the only exposure there is. Shaders that encode their own output, such as panoramas', do not follow it.",
+    description: "Brightens or darkens the rendered scene by a factor of two for each EV, applied on top of any sky exposure. With the sky model off it is the only exposure there is.",
     unit: EV,
     kind: "number",
     bounds: () => ({ min: -16, max: 16 }),

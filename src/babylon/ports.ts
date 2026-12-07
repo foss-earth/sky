@@ -81,6 +81,8 @@ export interface TerrainLighting {
   surfaceLit?: TerrainSurfaceLighting | null;
   /** Finite-segment aerial perspective for terrain; absent or null disables distance haze. */
   aerial?: TerrainAerialPerspective | null;
+  /** When true (`ldr-gpu` Path 1B-ldr), encode linear output via invertible Naka-Rushton into 8-bit sRGB. */
+  ldrEncode?: boolean;
 }
 
 /**

@@ -201,6 +201,7 @@ describe("Sky/Time injected panel lifecycle", () => {
   });
   it("rolls back live curve drag edits and exposure mode on Escape or pointercancel", () => {
     const h = harness();
+    h.settings.set("sky.exposure.meterRange", { min: 1, max: 16 });
     const panel = createSkyPanel({ document, settings: h.settings, getPlace: () => h.place.value, now: () => h.now.utcMs, ui: h.ui, refresh: h.source, panelStorage: null });
     document.body.append(panel.element);
     const curveEl = panel.element.querySelector<HTMLElement>("[data-star-exposure-curve]")!;
@@ -247,6 +248,7 @@ describe("Sky/Time injected panel lifecycle", () => {
   });
   it("shows a hover probe and hypothetical readout on pointermove without moving the live dot, and clears on pointerleave", () => {
     const h = harness();
+    h.settings.set("sky.exposure.meterRange", { min: 1, max: 16 });
     const panel = createSkyPanel({
       document, settings: h.settings, getPlace: () => h.place.value, now: () => h.now.utcMs,
       ui: h.ui, refresh: h.source, panelStorage: null,

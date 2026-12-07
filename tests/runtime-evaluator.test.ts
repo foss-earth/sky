@@ -127,7 +127,7 @@ describe("Sky runtime with its evaluation away from the page", () => {
     away.answer(); await settle(); worker.sky.update(); compare(9096);
     expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("page");
     for (const [index, adaptation, min, max] of [[0, 0.75, 1, 16], [1, 1, -12, 20], [2, 0.2, 12, 14]] as const) {
-      for (const h of [page, worker]) { h.settings.setMany({ "sky.time.utcHours": 2 + index, "sky.exposure.mode": "metered",
+      for (const h of [page, worker]) { h.settings.setMany({ "sky.exposure.pipeline": "legacy", "sky.time.utcHours": 2 + index, "sky.exposure.mode": "metered",
         "sky.exposure.adaptation": adaptation, "sky.exposure.meterRange": { min, max } }); h.sky.update(); }
       away.answer(); await settle(); worker.sky.update(); compare();
       expect(worker.sky.getEnvironment()?.stars?.atmosphere).toBe("worker");
@@ -166,7 +166,7 @@ describe("Sky runtime with its evaluation away from the page", () => {
       worker.sky.update();
     };
     // Orbital day (noon at 0°E): optimized lifts stars partway above scene EV; physical keeps them at scene EV (invisible).
-    for (const h of [page, worker]) h.settings.setMany({ "sky.stars.mode": "catalogue", "sky.stars.exposure": "optimized", "sky.time.utcHours": 12 });
+    for (const h of [page, worker]) h.settings.setMany({ "sky.exposure.pipeline": "legacy", "sky.exposure.meterRange": { min: 1, max: 16 }, "sky.stars.mode": "catalogue", "sky.stars.exposure": "optimized", "sky.time.utcHours": 12 });
     await advance();
     const optDay = worker.sky.getEnvironment()!;
     expect(optDay.ev100).toBeGreaterThan(14);

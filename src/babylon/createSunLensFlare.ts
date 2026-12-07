@@ -21,6 +21,8 @@ const probeRays = DISC_SAMPLES.map(sample => {
   return { x: x * scale, y: y * scale, z: scale, byte: sample.index * 4 };
 });
 
+export type LensFlareOutputMode = "clamp" | "hdr" | "ldr";
+
 export interface SunLensFlareView {
   mode: Exclude<LensFlareMode, "off">;
   direction: Vector3;
@@ -28,8 +30,10 @@ export interface SunLensFlareView {
   /** Sine of the geometric horizon's dip, negative below the observer's horizontal. */
   horizonDot: number;
   illuminance: Readonly<Rgb>;
-  /** White after renderer exposure compensation, cd/m². */
+  /** White after renderer exposure compensation (or evBase white when PostProcess 0 applies gain), cd/m². */
   white: number;
+  /** Render-target output encoding: clamped SDR (default), unclamped HDR (`hdr-gpu`), or invertible LDR (`ldr-gpu`). */
+  outputMode?: LensFlareOutputMode;
 }
 
 export interface SunLensFlareOptions {
@@ -81,7 +85,7 @@ function lensImage(): NonNullable<typeof lensAtlas> {
 
 /**
  * A small depth image aimed at the Sun, reduced to a visible sample count,
- * then one screen-blended mesh. No full-screen copy or post-process chain.
+ * then one screen-blended (or additive in HDR) mesh. No full-screen copy or post-process chain.
  * Created only for an enabled setting, disposed when it is switched off.
  */
 export function createSunLensFlare(options: SunLensFlareOptions) {
@@ -127,10 +131,11 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
   const material = new ShaderMaterial("sky-flare-material", scene, {
     vertexSource: engine.isWebGPU ? quadVertexWgsl : quadVertexGlsl,
     fragmentSource: engine.isWebGPU ? quadFragmentWgsl : quadFragmentGlsl,
-  }, { attributes: ["position", "uv", "color"], uniforms: ["ready", "clearVisibility"], samplers: ["imageSampler", "visibilitySampler"], shaderLanguage, needAlphaBlending: true });
+  }, { attributes: ["position", "uv", "color"], uniforms: ["ready", "clearVisibility", "outputMode"], samplers: ["imageSampler", "visibilitySampler"], shaderLanguage, needAlphaBlending: true });
   material.setTexture("imageSampler", atlas);
   material.setTexture("visibilitySampler", visibility);
   material.setFloat("ready", 0);
+  material.setFloat("outputMode", 0);
   material.disableDepthWrite = true;
   material.depthFunction = Constants.ALWAYS;
   material.backFaceCulling = false;
@@ -244,6 +249,10 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
     generation++;
     const active = scene.activeCamera;
     state.mode = view.mode;
+    const outputMode = view.outputMode ?? "clamp";
+    material.setFloat("outputMode", outputMode === "hdr" ? 1 : outputMode === "ldr" ? 2 : 0);
+    // Screen blend (`src + dst*(1-src)`) turns negative when HDR values exceed 1.0; use additive in HDR.
+    material.alphaMode = outputMode === "hdr" ? Constants.ALPHA_ADD : Constants.ALPHA_SCREENMODE;
     const xr = active && (active.isRigCamera || active.cameraRigMode !== Camera.RIG_MODE_NONE);
     if (!active || xr) {
       setProbing(false);
