@@ -209,6 +209,12 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
     }, delay);
   }
 
+  const nextOccluders: AbstractMesh[] = [];
+  let lastOccluders: AbstractMesh[] = [];
+  let hasUploadedQuads = false;
+  const lastPositions = new Float32Array(positions.length);
+  const lastColors = new Float32Array(colors.length);
+
   function setProbing(enabled: boolean): void {
     if (probing === enabled) return;
     probing = enabled;
@@ -216,24 +222,35 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
     else {
       const index = scene.customRenderTargets.indexOf(target);
       if (index >= 0) scene.customRenderTargets.splice(index, 1);
-      target.renderList = [];
+      if (lastOccluders.length > 0) {
+        lastOccluders = [];
+        target.renderList = [];
+      }
     }
   }
 
   function occluders(active: Camera): AbstractMesh[] {
-    return scene.meshes.filter(m => {
-      if (m === mesh || !m.isEnabled() || !m.isVisible || m.visibility <= 0 || m.infiniteDistance
-        || !m.material || m.material.disableDepthWrite || m.material.needAlphaBlendingForMesh(m)
-        || !(m.layerMask & active.layerMask)) return false;
+    nextOccluders.length = 0;
+    const meshes = scene.meshes;
+    const activeMask = active.layerMask;
+    for (let i = 0; i < meshes.length; i += 1) {
+      const m = meshes[i]!;
+      if (m === mesh || !m.isVisible || m.visibility <= 0 || m.infiniteDistance || !m.isEnabled(false)
+        || (m.layerMask & activeMask) === 0 || !m.material || m.material.disableDepthWrite
+        || !m.isEnabled() || m.material.needAlphaBlendingForMesh(m)) continue;
       // Animated vertices, instances and custom bounds can extend outside a mesh's static box.
       if (m.skeleton || m.morphTargetManager || m.bakedVertexAnimationManager || m.hasInstances || m.hasThinInstances
         || m.isAnInstance || m.billboardMode || m.alwaysSelectAsActiveMesh || m.doNotSyncBoundingInfo
-        || (m instanceof Mesh && m.hasLODLevels)) return true;
+        || (m instanceof Mesh && m.hasLODLevels)) {
+        nextOccluders.push(m);
+        continue;
+      }
       // The scene has not advanced its render ID yet. A moved mesh can still
       // claim that ID from the previous draw even though its transform changed.
       m.computeWorldMatrix(!m.isSynchronized());
-      return camera.isInFrustum(m.getBoundingInfo().boundingBox);
-    });
+      if (camera.isInFrustum(m.getBoundingInfo().boundingBox)) nextOccluders.push(m);
+    }
+    return nextOccluders;
   }
 
   function publish(source: LensFlareState["sources"][number], irradiance: Readonly<Rgb>, white: number, count: number): void {
@@ -355,7 +372,16 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
         mask.update(maskBytes);
         maskNeedsUpload = false;
       }
-      target.renderList = list;
+      let listChanged = list.length !== lastOccluders.length;
+      if (!listChanged) {
+        for (let i = 0; i < list.length; i += 1) {
+          if (list[i] !== lastOccluders[i]) { listChanged = true; break; }
+        }
+      }
+      if (listChanged) {
+        lastOccluders = list.slice();
+        target.renderList = lastOccluders;
+      }
       target.resetRefreshCounter();
     }
     pending = true;
@@ -379,8 +405,27 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
     quad(0, shown.x, shown.y, SUN_LENS.glareHalfAngle, SUN_LENS.glareShare, [1, 1, 1], 0);
     SUN_LENS.ghosts.forEach((g, i) => quad(i + 1, shown.x * (1 - g.spacing), shown.y * (1 - g.spacing), g.radius * Math.PI / 180,
       drawGhosts ? g.share : 0, g.tint, 1));
-    mesh.updateVerticesData(VertexBuffer.PositionKind, positions, false, false);
-    mesh.updateVerticesData(VertexBuffer.ColorKind, colors, false, false);
+    let posChanged = !hasUploadedQuads;
+    let colChanged = !hasUploadedQuads;
+    if (!posChanged) {
+      for (let i = 0; i < positions.length; i += 1) {
+        if (positions[i] !== lastPositions[i]) { posChanged = true; break; }
+      }
+    }
+    if (!colChanged) {
+      for (let i = 0; i < colors.length; i += 1) {
+        if (colors[i] !== lastColors[i]) { colChanged = true; break; }
+      }
+    }
+    if (posChanged) {
+      lastPositions.set(positions);
+      mesh.updateVerticesData(VertexBuffer.PositionKind, positions, false, false);
+    }
+    if (colChanged) {
+      lastColors.set(colors);
+      mesh.updateVerticesData(VertexBuffer.ColorKind, colors, false, false);
+    }
+    hasUploadedQuads = true;
     ready = resourcesReady();
     material.setFloat("ready", ready ? 1 : 0);
     if (!ready) waitReady();
