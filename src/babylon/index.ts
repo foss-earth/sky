@@ -8,3 +8,5 @@ export type { LensFlareMode, LensFlareState } from "./lensFlareModel.js";
 export * from "./readings.js";
 export * from "./createExposurePass.js";
 export * from "./exposureShaders.js";
+export * from "./createCloudLayers.js";
+export * from "./createPrecipitation.js";

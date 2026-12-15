@@ -5,6 +5,7 @@ import {
   Constants,
   DirectionalLight,
   HemisphericLight,
+  MaterialDefines,
   MaterialPluginBase,
   Matrix,
   Mesh,
@@ -15,10 +16,15 @@ import {
   Texture,
   Vector3,
   VertexBuffer,
+  type AbstractEngine,
   type AbstractMesh,
   type Scene,
+  type SubMesh,
+  type UniformBuffer,
 } from "@babylonjs/core";
 import { syncExposurePresetChange, type NightLightsExposureMode, type SkyModel, type StarExposureMode } from "../settings.js";
+import { cloudSunTransmittance, createCloudLayers, type CloudLayersRenderer, type SkyClouds } from "./createCloudLayers.js";
+import { createPrecipitation, type PrecipitationRenderer, type SkyPrecipitation } from "./createPrecipitation.js";
 import {
   EV_REF,
   EXPOSURE_PRESET_IDS,
@@ -59,8 +65,8 @@ import { createNightLights, type NightLights, type NightLightsOptions, type Nigh
 import { createStarField, STAR_FADE_HEADROOM_MAG, starImageMean, starPixelAngleChanged, starsCouldShow, visibleStarMagnitudeLimit, type StarField, type StarFieldCost } from "./createStarField.js";
 import { cleanupAll } from "./cleanup.js";
 import { DISPLAY_GAMMA, RAD_TO_DEG } from "../units.js";
-import { AERIAL_STATIC_LUT_LAYOUT, buildAerialStaticLuts, type AerialStaticLuts } from "../aerialPerspective.js";
-import type { SkyTerrainPorts, NightTilePorts, TerrainAerialPerspective, TerrainLighting, TerrainNightLighting, TerrainSurfaceLighting } from "./ports.js";
+import { AERIAL_CAMERA_LUT_LAYOUT, buildAerialCameraLut, buildAerialStaticLuts, type AerialCameraLut, type AerialStaticLuts } from "../aerialPerspective.js";
+import type { SkyTerrainPorts, NightTilePorts, TerrainAerialPerspective, TerrainFog, TerrainLighting, TerrainNightLighting, TerrainSurfaceLighting } from "./ports.js";
 import type { SkyEcefToGeodetic } from "../skyState.js";
 import { createSunLensFlare } from "./createSunLensFlare.js";
 import { sunHorizonWeight, type LensFlareState } from "./lensFlareModel.js";
@@ -92,7 +98,7 @@ class SkyDomeDepth extends MaterialPluginBase {
     return language === ShaderLanguage.GLSL || language === ShaderLanguage.WGSL;
   }
 
-  override getCustomCode(shaderType: string, language = ShaderLanguage.GLSL) {
+  override getCustomCode(shaderType: string, language = ShaderLanguage.GLSL): { [pointName: string]: string } | null {
     if (shaderType !== "vertex") return null;
     const position = language === ShaderLanguage.WGSL ? "vertexOutputs.position" : "gl_Position";
     return { CUSTOM_VERTEX_MAIN_END: `
@@ -108,6 +114,99 @@ class SkyDomeDepth extends MaterialPluginBase {
     ` };
   }
 }
+
+/** The least sine of elevation the dome's fog is found at: 0.6°, past which the Earth's curvature bounds the path. */
+const SKY_FOG_LEAST_SINE = "0.01";
+/** Visibility of the clear air the atmosphere model already draws, m: the weather's haze adds only what is thicker. */
+export const CLEAR_AIR_VISIBILITY_METERS = 30_000;
+/** Koschmieder's constant: visibility is where 5% contrast is left, at an extinction of ln(1/0.05) ≈ 3 over it. */
+const KOSCHMIEDER = 3;
+/** The eye's least height over the ground for the fog, in scale heights: below that the ground hides the haze anyway. */
+const FOG_LEAST_HEIGHT = -2;
+/** The dome's fog depth straight up when the haze is as thick at every height: fully the fog's colour. */
+const FOG_DOME_DEPTH_MOST = 1e4;
+/** The weather's extinction beyond the clear air's at the ground, 1/m; none for a visibility that is not a positive number. */
+export function fogExtinction(visibilityMeters: number): number {
+  if (!(visibilityMeters > 0)) return 0;
+  return Math.max(0, KOSCHMIEDER / visibilityMeters - KOSCHMIEDER / CLEAR_AIR_VISIBILITY_METERS);
+}
+class SkyDomeFogDefines extends MaterialDefines {
+  SKY_DOME_FOG = false;
+}
+
+/**
+ * Blends the dome toward the fog's colour where the weather's haze is
+ * thickest, at the horizon. The haze's optical depth straight up from the eye
+ * is k = β·H·e^−a, and along a ray at elevation E it is k / sin E, held at
+ * that of 0.6°, about what the Earth's curvature allows. Joins the dome's
+ * material only once fog is first turned on, so a sky that never had fog has
+ * no trace of it; turned off, its define is gone.
+ */
+class SkyDomeFog extends MaterialPluginBase {
+  /** The fog's colour encoded as the dome's vertices are, and in w the depth straight up. */
+  readonly value: [number, number, number, number] = [0, 0, 0, 0];
+  private enabled = false;
+
+  constructor(material: StandardMaterial) {
+    super(material, "SkyDomeFog", 110, new SkyDomeFogDefines(), true, true);
+  }
+
+  setEnabled(enabled: boolean): void {
+    if (this.enabled === enabled) return;
+    this.enabled = enabled;
+    this.markAllDefinesAsDirty();
+  }
+
+  override isCompatible(language: ShaderLanguage): boolean {
+    return language === ShaderLanguage.GLSL || language === ShaderLanguage.WGSL;
+  }
+
+  override prepareDefines(defines: SkyDomeFogDefines): void {
+    // Defines made before the plugin joined do not list this name.
+    const known = Object.prototype.hasOwnProperty.call(defines, "SKY_DOME_FOG");
+    defines.SKY_DOME_FOG = this.enabled;
+    if (!known) defines.rebuild();
+  }
+
+  override getUniforms() {
+    // The shader's own uniform, declared with its define.
+    return { externalUniforms: ["skyDomeFog"] };
+  }
+
+  override bindForSubMesh(_uniformBuffer: UniformBuffer, _scene: Scene, _engine: AbstractEngine, subMesh: SubMesh): void {
+    if (!this.enabled) return;
+    const v = this.value;
+    subMesh.effect?.setFloat4("skyDomeFog", v[0], v[1], v[2], v[3]);
+  }
+
+  override getCustomCode(shaderType: string, language = ShaderLanguage.GLSL): { [pointName: string]: string } | null {
+    const wgsl = language === ShaderLanguage.WGSL;
+    if (shaderType === "vertex") {
+      return {
+        CUSTOM_VERTEX_DEFINITIONS: `#ifdef SKY_DOME_FOG
+${wgsl ? "varying vSkyDomeFogDir: vec3f;" : "varying vec3 vSkyDomeFogDir;"}
+#endif`,
+        CUSTOM_VERTEX_MAIN_END: `#ifdef SKY_DOME_FOG
+${wgsl ? "vertexOutputs.vSkyDomeFogDir = vertexInputs.position;" : "vSkyDomeFogDir = position;"}
+#endif`,
+      };
+    }
+    if (shaderType === "fragment") {
+      return {
+        CUSTOM_FRAGMENT_DEFINITIONS: `#ifdef SKY_DOME_FOG
+${wgsl ? "uniform skyDomeFog: vec4f;\nvarying vSkyDomeFogDir: vec3f;" : "uniform vec4 skyDomeFog;\nvarying vec3 vSkyDomeFogDir;"}
+#endif`,
+        CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: `#ifdef SKY_DOME_FOG
+${wgsl
+    ? `{ let skyFogSine = max(normalize(fragmentInputs.vSkyDomeFogDir).y, ${SKY_FOG_LEAST_SINE}); let skyFogShare = 1.0 - exp(-uniforms.skyDomeFog.w / skyFogSine); color = vec4f(mix(color.rgb, uniforms.skyDomeFog.rgb, skyFogShare), color.a); }`
+    : `{ float skyFogSine = max(normalize(vSkyDomeFogDir).y, ${SKY_FOG_LEAST_SINE}); float skyFogShare = 1.0 - exp(-skyDomeFog.w / skyFogSine); color.rgb = mix(color.rgb, skyDomeFog.rgb, skyFogShare); }`}
+#endif`,
+      };
+    }
+    return null;
+  }
+}
+
 /** The Sun's fastest motion in the sky, degrees per second: a turn of the Earth a day. */
 const SUN_DEGREES_PER_SECOND = 360 / 86_400;
 /** The height the air's density is followed by the haze layer below, and by the air above, m. */
@@ -293,7 +392,33 @@ export interface SkyRuntime {
   getNightLights(): SkyNightLights | null;
   /** Where the model is evaluated: by the evaluator, or on the page, with why an evaluator was retired. */
   getEvaluation(): SkyEvaluation;
+  /**
+   * The weather's haze and fog, or null for none, the default: then the
+   * terrain's and the dome's shaders have no trace of it. Turning it on or off
+   * recompiles them at the next frame; a new value is uniforms. Asks for no frame.
+   */
+  setFog(fog: SkyFog | null): void;
+  /**
+   * Weather cloud decks (up to two curved layers), or null for none (the default).
+   * Off, no mesh, material or noise texture is created. Never asks for a frame.
+   */
+  setClouds(clouds: SkyClouds | null): void;
+  /**
+   * Weather precipitation (rain streaks or falling snow around the eye), or null for none (the default).
+   * Off, no mesh or material is created. Never asks for a frame.
+   */
+  setPrecipitation(precip: SkyPrecipitation | null): void;
   dispose(): void;
+}
+
+/** The weather's haze and fog: thickest at the ground, thinning exponentially above it. */
+export interface SkyFog {
+  /** Visibility at the ground, m. Not a positive number, the air is as clear as the atmosphere draws it. */
+  visibilityMeters: number;
+  /** The haze's scale height above the ground, m; Infinity for air as thick at every height, as inside a cloud. */
+  scaleHeightMeters: number;
+  /** The ground's height above the ellipsoid, m. */
+  groundMeters: number;
 }
 
 export interface SkyEvaluation {
@@ -476,7 +601,10 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   let aerialGpu: {
     key: string;
     staticLuts: AerialStaticLuts;
+    cameraLut: AerialCameraLut;
     lutTexture: RawTexture;
+    reuseFlight: { halfData?: Uint16Array; floatData?: Float32Array };
+    reuseOrbit: { halfData?: Uint16Array; floatData?: Float32Array };
     gpuBytes: number;
     buildMs: number;
   } | null = null;
@@ -488,6 +616,26 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     sunDirection: [number, number, number];
     params: [number, number, number, number];
   }) | null = null;
+  /** The weather's fog as the host set it, and the terrain's, which each frame updates in place; null while it is off. */
+  let fogInput: SkyFog | null = null;
+  let activeTerrainFog: (TerrainFog & {
+    colour: [number, number, number];
+    eyePosition: [number, number, number];
+    eyeUp: [number, number, number];
+    params: [number, number, number, number];
+  }) | null = null;
+  /** The viewpoint's height above the ellipsoid at the last frame, m, so a new fog value applies before the next. */
+  let fogAltitudeMeters = 0;
+  let domeFog: SkyDomeFog | null = null;
+  const fogLuminance: [number, number, number] = [0, 0, 0];
+  let cloudsInput: SkyClouds | null = null;
+  let cloudLayers: CloudLayersRenderer | null = null;
+  let appliedSunTransmittance = 1;
+  let precipInput: SkyPrecipitation | null = null;
+  let precipitation: PrecipitationRenderer | null = null;
+  const weatherSunLight: [number, number, number] = [0, 0, 0];
+  const weatherSkyLight: [number, number, number] = [0, 0, 0];
+  const weatherHorizon: [number, number, number] = [0, 0, 0];
   let groundTable: Float32Array | null = null;
   let ephemeris: SolarEphemeris | null = null;
   let lunar: LunarEphemeris | null = null;
@@ -901,6 +1049,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   function disposeDome(): void {
     const previous = dome;
     dome = null;
+    // The material's disposal takes its plugins with it.
+    domeFog = null;
     if (previous) cleanupAll("Sky dome cleanup failed.", [
       () => previous.mesh.dispose(),
       () => previous.material.dispose(),
@@ -932,6 +1082,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     material.disableDepthWrite = true;
     material.fogEnabled = false;
     new SkyDomeDepth(material);
+    if (fogInput) domeFog = new SkyDomeFog(material);
     const mesh = new Mesh("sky-dome", scene);
     mesh.setVerticesData(VertexBuffer.PositionKind, positions, true);
     mesh.setVerticesData(VertexBuffer.ColorKind, colors, true, 4);
@@ -1042,20 +1193,39 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         status: { mode: "on", status: "off", reason: "Waiting for atmosphere tables", gpuBytes: 0, buildMs: 0 },
       };
     }
+    const altMeters = Math.max(0, state.observer.altitudeMeters);
+    const clusterEnd = altMeters > AERIAL_CAMERA_LUT_LAYOUT.clusterEndAltitudeMeters;
     const atmosphereChanged = !aerialGpu || aerialGpu.key !== atmosphereKey;
-    if (atmosphereChanged) {
-      const staticLuts = buildAerialStaticLuts(atmosphere, clock);
-      if (aerialGpu) {
-        aerialGpu.lutTexture.update(staticLuts.atlasHalf);
+    const staticLuts = atmosphereChanged ? buildAerialStaticLuts(atmosphere, clock) : aerialGpu!.staticLuts;
+    const prevLut = aerialGpu?.cameraLut ?? null;
+    const bothVacuum = prevLut !== null && prevLut.altitudeMeters > ATMOSPHERE.thicknessMeters && altMeters > ATMOSPHERE.thicknessMeters;
+    const altThreshold = prevLut ? Math.max(50, 0.02 * Math.max(altMeters, prevLut.altitudeMeters)) : 0;
+    const cameraLutStale = atmosphereChanged
+      || !prevLut
+      || prevLut.clusterEnd !== clusterEnd
+      || Math.abs(state.sunElevationDeg - prevLut.sunElevationDeg) > 0.25
+      || (!bothVacuum && Math.abs(altMeters - prevLut.altitudeMeters) > altThreshold);
+    if (cameraLutStale) {
+      const reuseFlight = aerialGpu?.reuseFlight ?? {};
+      const reuseOrbit = aerialGpu?.reuseOrbit ?? {};
+      const reuse = clusterEnd ? reuseOrbit : reuseFlight;
+      const cameraLut = buildAerialCameraLut(staticLuts, state, clock, reuse);
+      reuse.halfData = cameraLut.halfData;
+      reuse.floatData = cameraLut.floatData;
+      const buildMs = (atmosphereChanged ? staticLuts.buildMs : 0) + cameraLut.buildMs;
+      if (aerialGpu && aerialGpu.cameraLut.height === cameraLut.height && aerialGpu.cameraLut.width === cameraLut.width) {
+        aerialGpu.lutTexture.update(cameraLut.halfData);
         aerialGpu.key = atmosphereKey;
         aerialGpu.staticLuts = staticLuts;
-        aerialGpu.gpuBytes = staticLuts.gpuBytes;
-        aerialGpu.buildMs = staticLuts.buildMs;
+        aerialGpu.cameraLut = cameraLut;
+        aerialGpu.gpuBytes = cameraLut.gpuBytes;
+        aerialGpu.buildMs = buildMs;
       } else {
+        const previousTexture = aerialGpu?.lutTexture ?? null;
         const lutTexture = RawTexture.CreateRGBATexture(
-          staticLuts.atlasHalf,
-          staticLuts.atlasWidth,
-          staticLuts.atlasHeight,
+          cameraLut.halfData,
+          cameraLut.width,
+          cameraLut.height,
           scene,
           false,
           false,
@@ -1068,18 +1238,25 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         aerialGpu = {
           key: atmosphereKey,
           staticLuts,
+          cameraLut,
           lutTexture,
-          gpuBytes: staticLuts.gpuBytes,
-          buildMs: staticLuts.buildMs,
+          reuseFlight,
+          reuseOrbit,
+          gpuBytes: cameraLut.gpuBytes,
+          buildMs,
         };
+        if (previousTexture) {
+          cleanupAll("Aerial perspective texture disposal failed.", [() => previousTexture.dispose()]);
+        }
       }
     }
-    const liveRadius = ATMOSPHERE.planetRadiusMeters + Math.max(0, state.observer.altitudeMeters);
+    const lut = aerialGpu!.cameraLut;
+    const liveRadius = ATMOSPHERE.planetRadiusMeters + altMeters;
     const params: [number, number, number, number] = [
-      liveRadius,
-      state.solarIlluminanceLux * scale,
-      aerialGpu!.staticLuts.aerosolOpticalDepth,
-      1 / AERIAL_STATIC_LUT_LAYOUT.msFp16Scale,
+      lut.r0,
+      lut.muH,
+      (state.solarIlluminanceLux * scale) / AERIAL_CAMERA_LUT_LAYOUT.fp16Scale,
+      lut.clusterEnd ? 1 : 0,
     ];
     activeTerrainAerial = {
       lutTexture: aerialGpu!.lutTexture,
@@ -1101,6 +1278,17 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     };
   }
 
+  function disposeClouds(): void {
+    const prev = cloudLayers;
+    cloudLayers = null;
+    appliedSunTransmittance = 1;
+    prev?.dispose();
+  }
+  function disposePrecipitation(): void {
+    const prev = precipitation;
+    precipitation = null;
+    prev?.dispose();
+  }
   function disposeLensFlare(): void {
     const previous = lensFlare;
     lensFlare = null;
@@ -1120,13 +1308,24 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       return;
     }
     lensFlare ??= createSunLensFlare({ scene, requestRender: options.requestRender, clock, timers });
-    const horizonWeight = sunHorizonWeight(illumination.observer.altitudeMeters, Math.sin(illumination.sunElevationDeg / RAD_TO_DEG));
+    const sunSine = Math.sin(illumination.sunElevationDeg / RAD_TO_DEG);
+    const horizonWeight = sunHorizonWeight(illumination.observer.altitudeMeters, sunSine);
+    // Attenuate direct solar glare through overcast cloud decks and fog optical depth along the sun ray.
+    const cloudFlare = Math.max(0, (appliedSunTransmittance - 0.2) / 0.8);
+    const fogTrans = activeTerrainFog && domeFog && domeFog.value[3] > 0
+      ? Math.exp(-domeFog.value[3] / Math.max(sunSine, Number(SKY_FOG_LEAST_SINE)))
+      : 1;
+    const flareFactor = horizonWeight > 0 ? (cloudFlare * cloudFlare * fogTrans) / horizonWeight : 0;
     const effPipe = environment.exposure.pipeline;
     const flareOutputMode = effPipe === "hdr-gpu" ? "hdr" : effPipe === "ldr-gpu" ? "ldr" : "clamp";
     lensFlare.update({
       mode, direction: toScene(...illumination.sunDirection), up: toScene(...illumination.observer.up),
       horizonDot: -Math.sin(horizonDipDeg(illumination.observer.altitudeMeters) / RAD_TO_DEG),
-      illuminance: illumination.sunIlluminance.map(e => horizonWeight > 0 ? e / horizonWeight : 0) as Rgb,
+      illuminance: [
+        illumination.sunIlluminance[0] * flareFactor,
+        illumination.sunIlluminance[1] * flareFactor,
+        illumination.sunIlluminance[2] * flareFactor,
+      ],
       white: lastOwnsExposureComp ? sceneWhiteLuminance : sceneWhiteLuminance / 2 ** number("renderer.exposureEV"),
       outputMode: flareOutputMode,
     });
@@ -1307,6 +1506,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       disposeProbe,
       disposeNightLights,
       disposeLensFlare,
+      disposeClouds,
+      disposePrecipitation,
       disposeAerialGpu,
       disposeExposurePass,
       () => {
@@ -1460,7 +1661,10 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     directLight.direction.copyFrom(body.direction).scaleInPlace(-1);
     directLight.diffuse.set(peak > 0 ? body.illuminance[0] / peak : 1, peak > 0 ? body.illuminance[1] / peak : 1, peak > 0 ? body.illuminance[2] / peak : 1);
     directLight.specular.copyFrom(directLight.diffuse);
-    directLight.intensity = peak * scale;
+    const sunTrans = cloudsInput ? cloudSunTransmittance(cloudsInput.layers, state.observer.altitudeMeters) : 1;
+    appliedSunTransmittance = sunTrans;
+    const directCloudScale = direct === "sun" ? sunTrans : 1;
+    directLight.intensity = peak * scale * directCloudScale;
 
     // A hemispheric light's colour is the radiance a white surface facing it returns: E / π for the sky, and the ground's own luminance from below.
     skyLight.direction.copyFrom(up);
@@ -1489,6 +1693,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     let surfaceFactor: Rgb | null = null;
     const surface = settings.get("sky.surface.lighting");
     const world = options.getWorldMatrix();
+    presentFog(state, scale, kind, effectivePipeline === "ldr-gpu", world);
     const isGpuPipeline = effectivePipeline === "hdr-gpu" || effectivePipeline === "ldr-gpu";
     let nextLampBoost = 1;
     if (surface !== "photograph" && groundTable) {
@@ -1512,7 +1717,11 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       const albedoScale = number("sky.surface.albedoScale");
       const surfaceLit: TerrainSurfaceLighting = {
         directDirection: [surfDirectBody.direction.x, surfDirectBody.direction.y, surfDirectBody.direction.z],
-        directColor: [surfDirectBody.illuminance[0] * scale, surfDirectBody.illuminance[1] * scale, surfDirectBody.illuminance[2] * scale],
+        directColor: [
+          surfDirectBody.illuminance[0] * scale * (useSurfMoon ? 1 : sunTrans),
+          surfDirectBody.illuminance[1] * scale * (useSurfMoon ? 1 : sunTrans),
+          surfDirectBody.illuminance[2] * scale * (useSurfMoon ? 1 : sunTrans),
+        ],
         skyColor: [(state.surfaceSkyIlluminance[0] / Math.PI) * scale, (state.surfaceSkyIlluminance[1] / Math.PI) * scale, (state.surfaceSkyIlluminance[2] / Math.PI) * scale],
         groundColor: groundDisplay,
         localLightScale: albedoScale > 0 ? 1 / albedoScale : 1,
@@ -1524,13 +1733,14 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         centre: [centre.x, centre.y, centre.z],
         sunDirection: [surfaceSun.x, surfaceSun.y, surfaceSun.z],
         moonDirection: [surfaceMoon.x, surfaceMoon.y, surfaceMoon.z],
-        sunScale: [state.solarIlluminanceLux * reflect, state.solarIlluminanceLux * reflect, state.solarIlluminanceLux * reflect],
+        sunScale: [state.solarIlluminanceLux * reflect * sunTrans, state.solarIlluminanceLux * reflect * sunTrans, state.solarIlluminanceLux * reflect * sunTrans],
         moonScale: moon ? [moon.extraterrestrial[0] * reflect, moon.extraterrestrial[1] * reflect, moon.extraterrestrial[2] * reflect] : [0, 0, 0],
         ambient: perPoint ? [nightLight, nightLight, nightLight] : surfaceFactor,
         table: groundTable,
         night: lampsActive ? nightLighting(night.mode, imageryReflect(lampsScale), lampsScale, lampTint, switchSine) : null,
         surfaceLit,
         aerial: aerialResolved.aerial,
+        fog: activeTerrainFog,
         ldrEncode: effectivePipeline === "ldr-gpu",
         hdrUnclamped: effectivePipeline === "hdr-gpu",
         encodeLampShareAlpha,
@@ -2351,6 +2561,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     stars?.orient(isRigidWorld(world) ? world : null);
     const aerialSun = observer.altitudeMeters >= ATMOSPHERE.thicknessMeters ? sunEcef : illumination?.sunDirection ?? sunEcef;
     updateAerialView(observer, aerialSun, world);
+    updateFogView(observer, world);
+    updateWeatherEffects(observer, aerialSun, world, kind);
     if (!lighting && illumination) {
       lighting = true;
       options.onLightingChange(true);
@@ -2370,9 +2582,167 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     aerial.eyePosition[1] = eye.y;
     aerial.eyePosition[2] = eye.z;
     aerial.eyeRadiusMeters = ATMOSPHERE.planetRadiusMeters + Math.max(0, observer.altitudeMeters);
-    aerial.params[0] = aerial.eyeRadiusMeters;
     writeAerialDirection(aerial.eyeUp, observer.up, world);
     writeAerialDirection(aerial.sunDirection, sunEcef, world);
+  }
+
+  /**
+   * The fog's colour and the dome's blend, when the sky is shown: the mean of
+   * the dome's lowest row at or above the Earth's horizon, or without a dome
+   * the sky's mean radiance. Without fog, takes it off the dome.
+   */
+  function presentFog(state: SkyIllumination, scale: number, kind: Exclude<SkyModel, "off">, ldr: boolean, world: Matrix | null): void {
+    const input = fogInput;
+    if (!input) {
+      activeTerrainFog = null;
+      domeFog?.setEnabled(false);
+      return;
+    }
+    horizonLuminance(state, kind === "dome" ? dome?.geometry ?? null : null, fogLuminance);
+    if (!activeTerrainFog) {
+      const eye = scene.activeCamera?.globalPosition;
+      activeTerrainFog = { colour: [0, 0, 0], eyePosition: [eye?.x ?? 0, eye?.y ?? 0, eye?.z ?? 0], eyeUp: [0, 0, 1], params: [0, 0, 0, 0] };
+      writeAerialDirection(activeTerrainFog.eyeUp, state.observer.up, world);
+      fogAltitudeMeters = state.observer.altitudeMeters;
+    }
+    const colour = activeTerrainFog.colour;
+    for (let band = 0; band < 3; band++) colour[band] = fogLuminance[band]! * scale;
+    if (kind === "dome" && dome) {
+      domeFog ??= new SkyDomeFog(dome.material);
+      domeFog.setEnabled(true);
+      // Encoded as the dome's vertices are, so the blend meets the terrain's fog at the horizon.
+      const invGamma = 1 / DISPLAY_GAMMA;
+      for (let band = 0; band < 3; band++) {
+        const l = fogLuminance[band]! * scale;
+        domeFog.value[band] = l > 0 ? (ldr ? encodeLdrNakaRushton(l) : l) ** invGamma : 0;
+      }
+    } else {
+      domeFog?.setEnabled(false);
+    }
+    writeFogParams(activeTerrainFog, input, fogAltitudeMeters);
+  }
+
+  function horizonLuminance(state: SkyIllumination, geometry: SkyDomeGeometry | null, out: [number, number, number]): void {
+    if (geometry) {
+      const { rows, columns, directions, luminances } = geometry;
+      const horizonMu = -Math.sin(horizonDipDeg(state.observer.altitudeMeters) / RAD_TO_DEG);
+      let best = -1, bestMu = Infinity;
+      for (let row = 0; row < rows; row++) {
+        const mu = directions[row * columns * 3 + 1]!;
+        if (mu >= horizonMu && mu < bestMu) { bestMu = mu; best = row; }
+      }
+      if (best >= 0) {
+        let r = 0, g = 0, b = 0;
+        for (let at = best * columns * 3, end = at + columns * 3; at < end; at += 3) {
+          r += luminances[at]!; g += luminances[at + 1]!; b += luminances[at + 2]!;
+        }
+        if (r + g + b > 0) {
+          out[0] = r / columns; out[1] = g / columns; out[2] = b / columns;
+          return;
+        }
+      }
+    }
+    out[0] = state.skyIlluminance[0] / Math.PI;
+    out[1] = state.skyIlluminance[1] / Math.PI;
+    out[2] = state.skyIlluminance[2] / Math.PI;
+  }
+
+  /** The fog's extinction, scale and the eye's height over the ground, and the dome's depth straight up. Allocates nothing. */
+  function writeFogParams(fog: NonNullable<typeof activeTerrainFog>, input: SkyFog, altitudeMeters: number): void {
+    const beta = fogExtinction(input.visibilityMeters);
+    const height = input.scaleHeightMeters;
+    const inverseHeight = height > 0 && Number.isFinite(height) ? 1 / height : 0;
+    const above = altitudeMeters - input.groundMeters;
+    const a = inverseHeight > 0 && Number.isFinite(above) ? Math.max(FOG_LEAST_HEIGHT, above * inverseHeight) : 0;
+    fog.params[0] = beta;
+    fog.params[1] = inverseHeight;
+    fog.params[2] = a;
+    fog.params[3] = 1 / (2 * ATMOSPHERE.planetRadiusMeters);
+    if (domeFog) domeFog.value[3] = beta <= 0 ? 0 : inverseHeight > 0 ? Math.min(FOG_DOME_DEPTH_MOST, (beta * Math.exp(-a)) / inverseHeight) : FOG_DOME_DEPTH_MOST;
+  }
+
+  /** Each frame with fog: the rendered camera, its up, and its height over the ground. */
+  function updateFogView(observer: SkyObserver, world: Matrix | null): void {
+    const fog = activeTerrainFog;
+    const input = fogInput;
+    const eye = scene.activeCamera?.globalPosition;
+    if (!fog || !input || !eye) return;
+    fog.eyePosition[0] = eye.x;
+    fog.eyePosition[1] = eye.y;
+    fog.eyePosition[2] = eye.z;
+    writeAerialDirection(fog.eyeUp, observer.up, world);
+    fogAltitudeMeters = observer.altitudeMeters;
+    writeFogParams(fog, input, fogAltitudeMeters);
+  }
+
+  function updateWeatherEffects(
+    observer: SkyObserver,
+    sunEcef: readonly [number, number, number],
+    world: Matrix | null,
+    kind: Exclude<SkyModel, "off">,
+  ): void {
+    const hasClouds = cloudsInput !== null && cloudsInput.layers.length > 0;
+    const hasPrecip = precipInput !== null && precipInput.phase !== "none" && precipInput.mmPerHour > 0;
+    if (!hasClouds && !cloudLayers && !hasPrecip && !precipitation) return;
+
+    const state = illumination;
+    if (hasClouds && state) {
+      const nextTrans = cloudSunTransmittance(cloudsInput!.layers, observer.altitudeMeters);
+      if (Math.abs(nextTrans - appliedSunTransmittance) > 0.01 && directLight && skyLight) {
+        show(kind);
+      }
+    } else if (!hasClouds && Math.abs(1 - appliedSunTransmittance) > 0.01 && state && directLight && skyLight) {
+      show(kind);
+    }
+
+    if (!state) {
+      cloudLayers?.hide();
+      precipitation?.hide();
+      return;
+    }
+
+    const scale = sceneWhiteLuminance > 0 ? 1 / sceneWhiteLuminance : 1;
+    const effPipe = lastEffectivePipeline ?? requestedPipeline();
+    const outputMode: 0 | 1 | 2 = effPipe === "hdr-gpu" ? 1 : effPipe === "ldr-gpu" ? 2 : 0;
+    weatherSunLight[0] = state.sunIlluminance[0] * scale;
+    weatherSunLight[1] = state.sunIlluminance[1] * scale;
+    weatherSunLight[2] = state.sunIlluminance[2] * scale;
+    weatherSkyLight[0] = (state.skyIlluminance[0] / Math.PI) * scale;
+    weatherSkyLight[1] = (state.skyIlluminance[1] / Math.PI) * scale;
+    weatherSkyLight[2] = (state.skyIlluminance[2] / Math.PI) * scale;
+
+    if (hasClouds) {
+      if (!activeTerrainFog) horizonLuminance(state, kind === "dome" ? dome?.geometry ?? null : null, fogLuminance);
+      weatherHorizon[0] = fogLuminance[0] * scale;
+      weatherHorizon[1] = fogLuminance[1] * scale;
+      weatherHorizon[2] = fogLuminance[2] * scale;
+      cloudLayers ??= createCloudLayers(scene);
+      cloudLayers.update(cloudsInput!, {
+        observer,
+        sunEcef,
+        sunLightOverWhite: weatherSunLight,
+        skyLightOverWhite: weatherSkyLight,
+        horizonOverWhite: weatherHorizon,
+        fogBeta: activeTerrainFog ? activeTerrainFog.params[0] : 0,
+        outputMode,
+        world,
+      });
+    } else {
+      cloudLayers?.hide();
+    }
+
+    if (hasPrecip) {
+      precipitation ??= createPrecipitation(scene);
+      precipitation.update(precipInput!, {
+        observer,
+        skyLightOverWhite: weatherSkyLight,
+        sunLightOverWhite: weatherSunLight,
+        outputMode,
+        world,
+      });
+    } else {
+      precipitation?.hide();
+    }
   }
 
   function writeAerialDirection(out: [number, number, number], from: readonly [number, number, number], world: Matrix | null): void {
@@ -2514,6 +2884,47 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       receiver = next;
     },
     getNightLights: readNightLights,
+    setFog(next) {
+      if (disposed) return;
+      if (!next) {
+        if (!fogInput) return;
+        fogInput = null;
+        // Shown at the next frame, which this does not ask for.
+        present = true;
+        return;
+      }
+      if (fogInput) {
+        fogInput.visibilityMeters = next.visibilityMeters;
+        fogInput.scaleHeightMeters = next.scaleHeightMeters;
+        fogInput.groundMeters = next.groundMeters;
+        if (activeTerrainFog) writeFogParams(activeTerrainFog, fogInput, fogAltitudeMeters);
+        return;
+      }
+      fogInput = { visibilityMeters: next.visibilityMeters, scaleHeightMeters: next.scaleHeightMeters, groundMeters: next.groundMeters };
+      present = true;
+    },
+    setClouds(next) {
+      if (disposed) return;
+      if (!next) {
+        if (!cloudsInput) return;
+        cloudsInput = null;
+        cloudLayers?.hide();
+        if (Math.abs(1 - appliedSunTransmittance) > 0.01) present = true;
+        return;
+      }
+      cloudsInput = next;
+      const alt = illumination?.observer.altitudeMeters ?? fogAltitudeMeters;
+      if (Math.abs(cloudSunTransmittance(next.layers, alt) - appliedSunTransmittance) > 0.01) present = true;
+    },
+    setPrecipitation(next) {
+      if (disposed) return;
+      if (!next || next.phase === "none" || !(next.mmPerHour > 0)) {
+        precipInput = null;
+        precipitation?.hide();
+        return;
+      }
+      precipInput = next;
+    },
     getEvaluation: () => ({
       placement: evaluator ? "worker" : "page",
       retired: evaluatorFailure,

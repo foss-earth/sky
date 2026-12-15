@@ -207,7 +207,7 @@ describe("Sky host/runtime lifecycle", () => {
     expect(low.sky.getEnvironment()!.cost.computations).toBe(computations);
   });
 
-  it("reuses one static 32 KiB atmosphere atlas across flight and orbit without reallocating or rebuilding on altitude changes", () => {
+  it("builds the amortized phase-factored camera LUT (112 KiB flight / 448 KiB orbit), skips rebuilds in vacuum orbit and updates in place within a tier", () => {
     let altMeters = 1_500;
     const h = harness(
       { ecefToGeodetic: () => ({ latRad: 0, lonRad: 0, altMeters }) },
@@ -218,33 +218,39 @@ describe("Sky host/runtime lifecycle", () => {
     const flightEnv = h.sky.getEnvironment()!;
     const flightAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { update: (d: unknown) => void; dispose: () => void }; params: readonly number[] } | null }).aerial!;
     expect(flightEnv.aerialPerspective.status).toBe("ready");
-    expect(flightEnv.aerialPerspective.gpuBytes).toBe(32 * 1024);
-    expect(flightAerial.params[2]).toBeCloseTo(0.1, 6);
-    expect(flightAerial.params[3]).toBeCloseTo(0.001, 6);
-    const updateSpy = vi.spyOn(flightAerial.lutTexture, "update");
-    const disposeSpy = vi.spyOn(flightAerial.lutTexture, "dispose");
+    expect(flightEnv.aerialPerspective.gpuBytes).toBe(112 * 1024);
+    expect(flightAerial.params[0]).toBeCloseTo(6_371_000 + 1_500, 0);
+    expect(flightAerial.params[3]).toBe(0);
+    const updateFlightSpy = vi.spyOn(flightAerial.lutTexture, "update");
 
-    // Climb into orbit and descend back to flight: same static 64x64 atlas, zero texture updates or disposals.
-    altMeters = 400_000;
+    // Small altitude change within threshold does not rebuild the LUT.
+    altMeters = 1_520;
     h.sky.update();
-    const orbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[] } | null }).aerial!;
-    expect(orbitAerial.lutTexture).toBe(flightAerial.lutTexture);
-    expect(orbitAerial.params[0]).toBeCloseTo(6_371_000 + 400_000, 0);
+    expect(updateFlightSpy).not.toHaveBeenCalled();
 
-    altMeters = 2_000;
-    h.sky.update();
-    const backAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[] } | null }).aerial!;
-    expect(backAerial.lutTexture).toBe(flightAerial.lutTexture);
-    expect(updateSpy).not.toHaveBeenCalled();
-    expect(disposeSpy).not.toHaveBeenCalled();
-
-    // Changing aerosol optical depth updates the static atlas in place without reallocation.
+    // Changing aerosol optical depth updates the flight LUT in place without reallocating the texture.
     h.settings.set("sky.atmosphere.aerosolOpticalDepth", 0.25);
     h.sky.update();
     const dustyAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[] } | null }).aerial!;
     expect(dustyAerial.lutTexture).toBe(flightAerial.lutTexture);
-    expect(dustyAerial.params[2]).toBeCloseTo(0.25, 6);
-    expect(updateSpy).toHaveBeenCalledOnce();
-    expect(disposeSpy).not.toHaveBeenCalled();
+    expect(updateFlightSpy).toHaveBeenCalledOnce();
+
+    // Climb into orbit: switches to the 448 KiB 9-azimuth orbital LUT.
+    altMeters = 400_000;
+    h.sky.update();
+    const orbitEnv = h.sky.getEnvironment()!;
+    const orbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { update: (d: unknown) => void }; params: readonly number[]; eyeRadiusMeters?: number } | null }).aerial!;
+    expect(orbitEnv.aerialPerspective.gpuBytes).toBe(448 * 1024);
+    expect(orbitAerial.params[3]).toBe(1);
+    const updateOrbitSpy = vi.spyOn(orbitAerial.lutTexture, "update");
+
+    // Moving further out in vacuum orbit slides rays analytically with zero LUT rebuild.
+    altMeters = 800_000;
+    h.sky.update();
+    const higherOrbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[]; eyeRadiusMeters?: number } | null }).aerial!;
+    expect(higherOrbitAerial.lutTexture).toBe(orbitAerial.lutTexture);
+    expect(higherOrbitAerial.params[0]).toBeCloseTo(6_371_000 + 400_000, 0);
+    expect(higherOrbitAerial.eyeRadiusMeters).toBeCloseTo(6_371_000 + 800_000, 0);
+    expect(updateOrbitSpy).not.toHaveBeenCalled();
   });
 });

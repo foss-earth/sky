@@ -123,7 +123,7 @@ function setPassRatio(pass: PostProcess, ratio: number): void {
 function readEasuRatio(camera: Camera): number {
   const list = passesOf(camera);
   for (const pass of list) {
-    if (pass && pass.name === "EASU") {
+    if (pass && (pass.name === "EASU" || pass.name === "TemporalUpscale")) {
       const opts = (pass as unknown as MutableRatioPass)._options;
       if (typeof opts === "number" && Number.isFinite(opts) && opts > 0) return opts;
     }
@@ -194,9 +194,13 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
   const paramsU32 = new Uint32Array(8);
   const paramsF32 = new Float32Array(paramsU32.buffer);
   const readbackBins = new Uint32Array(EXPOSURE_HISTOGRAM_BINS);
-  let cachedBindGroupTexture: GPUTexture | null = null;
-  let cachedBindGroupView: GPUTextureView | null = null;
-  let cachedBindGroup: GPUBindGroup | null = null;
+  // Keyed per GPUTexture so temporal ping-ponging between TemporalInputA/B avoids recreating bind groups.
+  let cachedBindGroups = new WeakMap<GPUTexture, { view: GPUTextureView; bindGroup: GPUBindGroup }>();
+  const NAKA_ANCHOR_SCALE = 0.79 / 0.21;
+  let cachedGain = 1;
+  let cachedOpIdx = toneOperatorIndex(config.toneOperator);
+  let cachedDisplayWhite = whiteLuminanceForEv100(config.evDisplay);
+  let cachedSigmaPowN = Math.pow(0.18, config.nakaExponent) * NAKA_ANCHOR_SCALE;
 
   // Per-frame capture recorded inside PostProcess.onApply
   let renderedThisFrame = false;
@@ -254,9 +258,7 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     computePipeline = null;
     bindGroupLayout = null;
     computeDevice = null;
-    cachedBindGroupTexture = null;
-    cachedBindGroupView = null;
-    cachedBindGroup = null;
+    cachedBindGroups = new WeakMap();
     renderedThisFrame = false;
     renderedTexture = null;
   }
@@ -342,13 +344,13 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     cost.rtBytes = 0;
   }
 
-  const NAKA_ANCHOR_SCALE = 0.79 / 0.21;
-
   function createToneMapPass(targetPipeline: "hdr-gpu" | "ldr-gpu", initialDefines: string): PostProcess {
     const textureType =
       targetPipeline === "hdr-gpu"
         ? Constants.TEXTURETYPE_HALF_FLOAT
         : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+    const decodeMode = targetPipeline === "ldr-gpu" ? 1 : 0;
+    const bytesPerPixel = targetPipeline === "hdr-gpu" ? 8 : 4;
     const created = new PostProcess(
       EXPOSURE_TONEMAP_POST_PROCESS_NAME,
       EXPOSURE_TONEMAP_SHADER_NAME,
@@ -367,22 +369,19 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     // input RT receives the 3D scene directly and must clear color, depth, and stencil
     // each frame (disabling it leaves WebGPU loadOp="load" and causes frame smearing).
     created.onApply = effect => {
-      const gain = 2 ** (config.evBase - config.evDisplay + config.rendererExposureEV);
-      const opIdx = toneOperatorIndex(config.toneOperator);
-      const decodeMode = targetPipeline === "ldr-gpu" ? 1 : 0;
-      const displayWhite = whiteLuminanceForEv100(config.evDisplay);
-      const sigmaPowN = Math.pow(0.18, config.nakaExponent) * NAKA_ANCHOR_SCALE;
-      effect.setFloat("exposureGain", gain);
-      effect.setFloat4("toneParams", opIdx, config.nakaExponent, config.scotopicStrength, decodeMode);
-      effect.setFloat4("photometryParams", displayWhite, LDR_ENCODE_SIGMA, 1 / LDR_ENCODE_N, sigmaPowN);
+      effect.setFloat("exposureGain", cachedGain);
+      effect.setFloat4("toneParams", cachedOpIdx, config.nakaExponent, config.scotopicStrength, decodeMode);
+      effect.setFloat4("photometryParams", cachedDisplayWhite, LDR_ENCODE_SIGMA, 1 / LDR_ENCODE_N, cachedSigmaPowN);
 
       renderedThisFrame = true;
       renderedEvBase = config.evBase;
       renderedLampBoost = Math.max(1, config.lampBoost ?? 1);
-      renderedTexture = created.inputTexture?.texture ?? null;
+      // A temporal chain rotates the first pass's target to retain previous
+      // hardware depth. Meter the target Babylon actually bound this frame.
+      const forced = (created as unknown as { _forcedOutputTexture?: { texture: InternalTexture | null } })._forcedOutputTexture;
+      renderedTexture = (forced ?? created.inputTexture)?.texture ?? null;
       renderedWidth = Math.max(created.width, 0);
       renderedHeight = Math.max(created.height, 0);
-      const bytesPerPixel = targetPipeline === "hdr-gpu" ? 8 : 4;
       cost.rtBytes = renderedWidth * renderedHeight * bytesPerPixel;
     };
     return created;
@@ -405,9 +404,13 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     target.attachPostProcess(targetPass, 0);
   }
 
+  // The auxiliary compass camera shares the main framebuffer. Moving this
+  // pass to it would detach the primary depth history twice per presentation.
+  const primaryCamera = (): Camera | null => scene.activeCameras?.[0] ?? scene.activeCamera;
+
   function reconcile(): void {
     if (disposed || suspended) return;
-    const nextCamera = scene.activeCamera;
+    const nextCamera = primaryCamera();
     if (camera !== nextCamera) {
       detachPass();
       camera = nextCamera;
@@ -491,12 +494,9 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     try {
       computeDevice.queue.writeBuffer(paramsBuffer, 0, paramsU32);
       const explicitView = gpuTex.view;
-      let bindGroup = cachedBindGroup;
-      if (
-        !bindGroup
-        || cachedBindGroupTexture !== gpuTex.texture
-        || (explicitView !== null && cachedBindGroupView !== explicitView)
-      ) {
+      const cached = cachedBindGroups.get(gpuTex.texture);
+      let bindGroup = cached && (explicitView === null || cached.view === explicitView) ? cached.bindGroup : null;
+      if (!bindGroup) {
         const view = explicitView ?? gpuTex.texture.createView();
         bindGroup = computeDevice.createBindGroup({
           label: "foss-earth-exposure-histogram-bg",
@@ -507,9 +507,7 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
             { binding: 2, resource: { buffer: paramsBuffer } },
           ],
         });
-        cachedBindGroupTexture = gpuTex.texture;
-        cachedBindGroupView = view;
-        cachedBindGroup = bindGroup;
+        cachedBindGroups.set(gpuTex.texture, { view, bindGroup });
       }
       const encoder = computeDevice.createCommandEncoder({
         label: "foss-earth-exposure-histogram-enc",
@@ -571,7 +569,7 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
         || config.pipeline !== next.pipeline
         || config.toneOperator !== next.toneOperator
         || (config.scotopicStrength > 0.001) !== (next.scotopicStrength > 0.001)
-        || camera !== scene.activeCamera
+        || camera !== primaryCamera()
         || (pass !== null && (!camera || passesOf(camera)[0] !== pass));
       config.enabled = next.enabled;
       config.pipeline = next.pipeline;
@@ -585,6 +583,10 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
       config.meterHz = next.meterHz;
       config.meteringActive = next.meteringActive;
       config.lampBoost = next.lampBoost;
+      cachedGain = 2 ** (config.evBase - config.evDisplay + config.rendererExposureEV);
+      cachedOpIdx = toneOperatorIndex(config.toneOperator);
+      cachedDisplayWhite = whiteLuminanceForEv100(config.evDisplay);
+      cachedSigmaPowN = Math.pow(0.18, config.nakaExponent) * NAKA_ANCHOR_SCALE;
       if (structuralChanged || (next.enabled && !pass && engine.isWebGPU && (next.pipeline === "hdr-gpu" || next.pipeline === "ldr-gpu"))) {
         reconcile();
       } else if (pass && camera) {

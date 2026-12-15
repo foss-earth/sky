@@ -2,7 +2,7 @@
 
 Clear-sky atmosphere, astronomy, photometry, stars, and the Sky and Date and time tabs for FOSS Earth. Version 0.1.0.
 
-This repository owns the solar and lunar position models, the clear-atmosphere and sky-illumination model, the star catalogue and star field, night-light rendering, the clock helpers, and the two UI panels. Clouds, precipitation, winds, forecast ingestion and volumetric weather are not implemented here.
+This repository owns the solar and lunar position models, the clear-atmosphere and sky-illumination model, the star catalogue and star field, night-light rendering, the clock helpers, and the two UI panels. Winds, forecast ingestion and volumetric weather are not implemented here; opt-in curved cloud decks (`setClouds`), fog (`setFog`) and camera-local precipitation (`setPrecipitation`) are driven by host weather data.
 
 ## Exports
 
@@ -83,6 +83,9 @@ Both panels need the host's `document`, `settings`, `now`, `refresh.subscribe` a
 - NASA night maps use the host's `fetchTile`, `measureResponse`, `retryDelayMs` and `setNightLightMap`, so the engine keeps its cache, transport and retry behavior. Image decoding stays in the browser adapter.
 - One wake timer asks the host for a frame when the Sun crosses its update threshold.
 - `createStarField(scene, {clock})` and `GroundLightProbeOptions.clock` both require the host cost clock. The runtime passes the same clock to both.
+- `setFog({visibilityMeters, scaleHeightMeters, groundMeters})` adds a host's haze or fog, such as the weather's, beyond the clear air the atmosphere model draws. Off by default: with no fog the shaders have no define and no uniform. The terrain gets `TerrainLighting.fog` (extinction 3/V − 3/30 km at the ground, falling off as e^(−h/H) above it, coloured by the sky's horizon), and the dome thickens toward the horizon by the same optical depth. `scaleHeightMeters: Infinity` gives fog as thick at every height, as inside a cloud. `groundMeters` is in the same heights as `ecefToGeodetic`. Turning fog on or off (`setFog(null)`) builds the shaders again at the next frame; other changes write uniforms only. It never asks for a frame.
+- `setClouds({layers, simTimeSec})` draws up to two curved cloud decks (256² periodic tileable fBm + Worley noise built once on first use, parallax sun lighting, horizon fade, altitude proximity fade, and exact exposure `outputMode` 0/1/2 encoding) and dims direct sunlight by up to 80% beneath overcast while keeping ambient sky light. Off (`null`) creates no meshes, materials or textures and never asks for a frame.
+- `setPrecipitation({mmPerHour, phase, windNorthMps, windEastMps, velocityNorthMps, velocityEastMps, velocityUpMps, simTimeSec})` draws velocity-stretched axial rain streaks or gently swaying snow flakes around the camera with a 3 m near-eye clearance from one static 1,500-quad mesh scaled via `subMesh.indexCount`. Off (`null`) creates nothing and never asks for a frame.
 
 `bindSkyReadingsAndNotes({settings, sky})` binds the existing parameter homes to a Sky instance and keeps the original reading wording and units. Readings run when the UI asks for them. Call the returned detach function before replacing the binding and before disposing Sky. Detach removes watches, readings and owned notes, and disposes neither Sky nor the registry. `skyReadings`, `nightLightReadings` and `applySkyNotes` are also exported for custom composition.
 

@@ -14,17 +14,36 @@ type Vec3 = readonly [number, number, number];
  * physical atmosphere model as the sky dome, evaluated in linear light.
  */
 export interface TerrainAerialPerspective {
-  /** RGBA16F static atmosphere atlas (64×64, 32 KiB): rows 0..31 hold sun transmittance, rows 32..63 hold scaled multiple scattering. */
+  /** RGBA16F phase-factored camera aerial LUT (32×448 in flight = 112 KiB, 32×1792 above 10 km = 448 KiB). */
   lutTexture: BaseTexture;
   /** Observer position in scene coordinates before floating-origin subtraction, m. */
   eyePosition: Vec3;
-  /** Live radius in the atmospheric model, m. */
+  /** Live radius in the atmospheric model, separate from the radius baked into the LUT, m. */
   eyeRadiusMeters?: number;
   /** Unit vector radially outward from Earth centre at the observer, in scene coordinates. */
   eyeUp: Vec3;
   /** Unit vector toward the Sun in scene coordinates. */
   sunDirection: Vec3;
-  /** [liveEyeRadiusMeters, solarIlluminanceOverWhite, aerosolOpticalDepth, inverseMsFp16Scale]. */
+  /** [builtEyeRadiusMeters, builtHorizonMu, solarIlluminanceOverWhiteDivFp16, clusterEndFlag]. */
+  params: readonly [number, number, number, number];
+}
+
+/**
+ * Haze and fog beyond the clear air the aerial perspective draws, from the
+ * weather: an extinction that falls off exponentially above the ground. The
+ * runtime updates it in place each frame; the engine compares it once a frame.
+ */
+export interface TerrainFog {
+  /** The fog's colour in linear light, over white: the sky's horizon. */
+  colour: Readonly<Rgb>;
+  /** Observer position in scene coordinates before floating-origin subtraction, m. */
+  eyePosition: Vec3;
+  /** Unit vector radially outward from Earth centre at the observer, in scene coordinates. */
+  eyeUp: Vec3;
+  /**
+   * [extinction at the ground, 1/m; 1 / scale height, 1/m; the eye's height
+   * over the ground in scale heights, at least −2; 1 / (2 × the Earth's radius), 1/m].
+   */
   params: readonly [number, number, number, number];
 }
 
@@ -81,6 +100,8 @@ export interface TerrainLighting {
   surfaceLit?: TerrainSurfaceLighting | null;
   /** Finite-segment aerial perspective for terrain; absent or null disables distance haze. */
   aerial?: TerrainAerialPerspective | null;
+  /** Haze and fog from the weather (`SkyRuntime.setFog`); absent or null leaves the shader without it. */
+  fog?: TerrainFog | null;
   /** When true (`ldr-gpu` Path 1B-ldr), encode linear output via invertible Naka-Rushton into 8-bit sRGB. */
   ldrEncode?: boolean;
   /** When true (`hdr-gpu` Path 1A), preserve unclipped display-encoded HDR RGB (> 1.0) on PBR terrain materials past Babylon's `applyImageProcessing` saturate clamp. */
