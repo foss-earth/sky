@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { starExposureCurveEv100 } from "../skyState.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";

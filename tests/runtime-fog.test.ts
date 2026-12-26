@@ -1,6 +1,6 @@
 import { FreeCamera, Matrix, NullEngine, Scene, ShaderLanguage, Vector3, type Material } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { CLEAR_AIR_VISIBILITY_METERS, createSkyRuntime, fogExtinction, type SkyRuntime, type TerrainLighting } from "../src/babylon/index.js";
 

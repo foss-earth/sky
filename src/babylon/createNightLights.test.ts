@@ -2,7 +2,7 @@ import { NullEngine, Scene } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SKY_PARAMETERS } from "../settings.js";
 import { HOST_MAP_PARAMETERS } from "../../tests/host-settings.js";
-import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import {
   NIGHT_TILE_PIXELS, chooseNightWindow, horizonDistanceMeters, mercatorSpan, neededNightTiles, nightLightTileUrl, radianceOfGrey,
   type NightTile, type NightWindow,

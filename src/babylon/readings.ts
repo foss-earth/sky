@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { luminance, whiteLuminanceForEv100 } from "../skyState.js";
 import type { SkyEnvironment, SkyNightLights, SkyRuntime } from "./createSkyRuntime.js";
 

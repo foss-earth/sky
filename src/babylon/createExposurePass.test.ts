@@ -76,4 +76,38 @@ describe("createExposurePass", () => {
       engine.dispose();
     }
   });
+
+  it("ignores activeCamera swaps during intermediate render-target passes", () => {
+    const engine = new NullEngine();
+    Object.defineProperty(engine, "isWebGPU", { value: true, configurable: true });
+    const scene = new Scene(engine);
+    const primary = new FreeCamera("primary", Vector3.Zero(), scene);
+    const probe = new FreeCamera("sky-flare-probe-camera", Vector3.Zero(), scene);
+    scene.activeCamera = primary;
+
+    const exposurePass = createExposurePass({
+      scene,
+      engine,
+      onHistogram: () => {},
+    });
+
+    try {
+      exposurePass.sync(baseConfig({ pipeline: "hdr-gpu" }));
+      expect(livePasses(primary)).toHaveLength(1);
+      expect(livePasses(probe)).toHaveLength(0);
+
+      (scene as unknown as { _intermediateRendering: boolean })._intermediateRendering = true;
+      scene.activeCamera = probe;
+      expect(livePasses(primary)).toHaveLength(1);
+      expect(livePasses(probe)).toHaveLength(0);
+      scene.activeCamera = primary;
+      (scene as unknown as { _intermediateRendering: boolean })._intermediateRendering = false;
+      expect(livePasses(primary)).toHaveLength(1);
+      expect(livePasses(probe)).toHaveLength(0);
+    } finally {
+      exposurePass.dispose();
+      scene.dispose();
+      engine.dispose();
+    }
+  });
 });

@@ -1,6 +1,6 @@
 import { Constants, RawTexture, Texture, type InternalTexture, type Scene } from "@babylonjs/core";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
-import { isNumberRange } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import { isNumberRange } from "@g-ai/tabs-ui/settings";
 import {
   NIGHT_LIGHT_SATELLITES, NIGHT_TILE_PIXELS, chooseNightWindow, horizonDistanceMeters, isNightLightDate, mercatorSpan, neededNightTiles,
   nightGreysFromPixels, nightLightTileUrl, nightPixelAt, nightTexels, nightTileKey, radianceOfGrey, sameNightWindow, windowSlot,

@@ -1,7 +1,7 @@
 import type { SkyPanelUiPorts, SkyPanelRefreshPort, SkyPanelStorageOptions } from "./ports.js";
 import { createNightLightsExposureCurve } from "./nightLightsExposureCurve.js";
 import { EARTH_TAB } from "../settings.js";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 
 export interface EarthPanelOptions extends SkyPanelStorageOptions {
   document: Document;

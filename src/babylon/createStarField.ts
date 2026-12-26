@@ -1,10 +1,37 @@
-import { Color3, Constants, Material, Matrix, Mesh, Quaternion, RawTexture, StandardMaterial, Texture, Vector3, VertexBuffer, type Scene } from "@babylonjs/core";
+import { Color3, Constants, Material, MaterialPluginBase, Matrix, Mesh, Quaternion, RawTexture, ShaderLanguage, StandardMaterial, Texture, Vector3, VertexBuffer, type Scene } from "@babylonjs/core";
 import type { Atmosphere, Rgb } from "../atmosphere.js";
 import type { SkyObserver } from "../skyState.js";
 import type { StarAtmosphereResult } from "../starAtmosphere.js";
 import { starDirections, starIlluminanceLux, starTint, type Matrix3, type StarCatalogue } from "../stars.js";
 import { DISPLAY_GAMMA } from "../units.js";
 import { cleanupAll } from "./cleanup.js";
+
+/** Pin stars to the far plane using the scene's own projection, avoiding `ignoreCameraMaxZ` mid-draw projection rebuilds. */
+class StarFieldDepth extends MaterialPluginBase {
+  constructor(material: StandardMaterial) {
+    super(material, "StarFieldDepth", 100, undefined, true, true);
+  }
+
+  override isCompatible(language: ShaderLanguage): boolean {
+    return language === ShaderLanguage.GLSL || language === ShaderLanguage.WGSL;
+  }
+
+  override getCustomCode(shaderType: string, language = ShaderLanguage.GLSL): { [pointName: string]: string } | null {
+    if (shaderType !== "vertex") return null;
+    const position = language === ShaderLanguage.WGSL ? "vertexOutputs.position" : "gl_Position";
+    return { CUSTOM_VERTEX_MAIN_END: `
+      #ifdef USE_REVERSE_DEPTHBUFFER
+        #ifdef IS_NDC_HALF_ZRANGE
+          ${position}.z = 0.0;
+        #else
+          ${position}.z = -${position}.w;
+        #endif
+      #else
+        ${position}.z = ${position}.w;
+      #endif
+    ` };
+  }
+}
 
 /** The stars' radius, m: the dome's, past every far plane. */
 const STAR_RADIUS_METERS = 1e10;
@@ -199,10 +226,11 @@ export function createStarField(scene: Scene, options: { clock(): number }): Sta
   // within a few percent of the linear sum's encoding on a bright one.
   material.transparencyMode = Material.MATERIAL_ALPHABLEND;
   material.alphaMode = Constants.ALPHA_SCREENMODE;
+  new StarFieldDepth(material);
   const mesh = new Mesh("sky-stars", scene);
   mesh.material = material;
   mesh.infiniteDistance = true;
-  mesh.ignoreCameraMaxZ = true;
+  mesh.ignoreCameraMaxZ = false;
   mesh.alwaysSelectAsActiveMesh = true;
   mesh.doNotSyncBoundingInfo = true;
   mesh.isPickable = false;

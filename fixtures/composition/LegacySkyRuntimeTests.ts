@@ -2,7 +2,7 @@
 /** All immutable Sky runtime assertions, registered only by an installed public host composition. UNRUN. */
 import { FreeCamera, Matrix, NullEngine, Scene, StandardMaterial, Vector3, VertexBuffer, type DirectionalLight, type HemisphericLight, type Material, type Mesh } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry, type ParameterSpec, type SettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry, type ParameterSpec, type SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "@foss-earth/sky/settings";
 import { ev100ForIlluminance, luminance, whiteLuminanceForEv100, solarPosition, blackBodyTint, type StarCatalogue, type SkyEcefToGeodetic, type Rgb } from "@foss-earth/sky";
 import { createSkyRuntime, type SkyRuntime, type SkyTimers, type GroundLightProbe, type GroundLightProbeOptions,

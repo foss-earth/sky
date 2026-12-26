@@ -1,6 +1,7 @@
-import { FreeCamera, NullEngine, Scene, Vector3 } from "@babylonjs/core";
+import { FreeCamera, MeshBuilder, NullEngine, Scene, StandardMaterial, Vector3 } from "@babylonjs/core";
 import { describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
+import { createSunLensFlare } from "../src/babylon/createSunLensFlare.js";
 import { ghostApertureIntensity, ghostOffAxisResponse, lensFlareDisplayEnergy, lensFlareEnergy, lensFlareStops, sunDiscSamples, sunHorizonWeight, visibleSunFraction } from "../src/babylon/lensFlareModel.js";
 import { createSkyRuntime } from "../src/babylon/createSkyRuntime.js";
 import { SKY_PARAMETERS } from "../src/settings.js";
@@ -115,5 +116,70 @@ describe("the nominal Sun lens", () => {
       sky.update();
       expect(request).toHaveBeenCalledTimes(before);
     } finally { sky.dispose(); engine.dispose(); }
+  });
+
+  it("preserves scene depth and active camera projection while probing occluders", () => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    const camera = new FreeCamera("host", new Vector3(0, 0, -5), scene);
+    camera.minZ = 0.01;
+    camera.maxZ = 250_000;
+    camera.setTarget(Vector3.Zero());
+    scene.activeCamera = camera;
+
+    const occluder = MeshBuilder.CreateBox("building", { size: 4 }, scene);
+    occluder.position.set(0, 0, 10);
+    occluder.material = new StandardMaterial("building-mat", scene);
+
+    const flare = createSunLensFlare({
+      scene,
+      requestRender: () => {},
+      clock: () => 0,
+      timers: { set: () => 1, clear: () => {} },
+    });
+
+    try {
+      const flareMesh = scene.getMeshByName("sky-sun-lens-flare")!;
+      expect(flareMesh.renderingGroupId).toBe(2);
+      expect(scene.getAutoClearDepthStencilSetup(2).autoClear).toBe(false);
+
+      // Apply an off-axis safe-area shift onto the active camera projection.
+      const projection = camera.getProjectionMatrix(true);
+      (projection.m as unknown as Float32Array)[8] = -0.15;
+      (projection.m as unknown as Float32Array)[9] = 0.12;
+      projection.markAsUpdated();
+      scene.setTransformMatrix(camera.getViewMatrix(), projection);
+
+      const nonIntermediateSwitches: string[] = [];
+      scene.onActiveCameraChanged.add(() => {
+        if (!scene._isInIntermediateRendering()) {
+          nonIntermediateSwitches.push(scene.activeCamera?.name ?? "null");
+        }
+      });
+
+      flare.update({
+        mode: "flare",
+        direction: new Vector3(0, 0, 1),
+        up: Vector3.Up(),
+        horizonDot: -0.1,
+        illuminance: [100_000, 95_000, 85_000],
+        white: 35_000,
+        outputMode: "hdr",
+      });
+      scene.onBeforeRenderObservable.notifyObservers(scene);
+
+      const probeTarget = scene.customRenderTargets.find(rt => rt.name === "sky-flare-depth");
+      expect(probeTarget).toBeDefined();
+      expect(probeTarget?.useCameraPostProcesses).toBe(false);
+      expect(nonIntermediateSwitches).toEqual([]);
+      expect(camera.getProjectionMatrix().m[8]).toBeCloseTo(-0.15, 6);
+      expect(camera.getProjectionMatrix().m[9]).toBeCloseTo(0.12, 6);
+      expect(scene.getProjectionMatrix().m[8]).toBeCloseTo(-0.15, 6);
+      expect(scene.getProjectionMatrix().m[9]).toBeCloseTo(0.12, 6);
+    } finally {
+      flare.dispose();
+      scene.dispose();
+      engine.dispose();
+    }
   });
 });

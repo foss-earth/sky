@@ -1,6 +1,6 @@
 import { FreeCamera, Matrix, NullEngine, Scene, Vector3 } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import {
   PRECIPITATION_MAX_DROPS,

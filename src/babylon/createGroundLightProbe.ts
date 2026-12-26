@@ -116,6 +116,7 @@ export function createGroundLightProbe(options: GroundLightProbeOptions): Ground
     created.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
     created.renderParticles = false;
     created.renderSprites = false;
+    created.useCameraPostProcesses = false;
     // After the target is unbound, when its render pass has ended: WebGPU cannot read a texture its open pass is drawing to.
     created.onAfterUnbindObservable.add(() => {
       const request = pending;

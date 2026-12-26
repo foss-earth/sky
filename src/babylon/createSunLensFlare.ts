@@ -110,6 +110,7 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
   target.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
   target.renderParticles = false;
   target.renderSprites = false;
+  target.useCameraPostProcesses = false;
   const maskBytes = new Uint8Array(size * size * 4);
   const mask = RawTexture.CreateRGBATexture(maskBytes, size, size, scene, false, false, Texture.NEAREST_SAMPLINGMODE);
   const visibility = new RenderTargetTexture("sky-flare-visibility", 1, scene, {
@@ -146,7 +147,10 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
   mesh.isPickable = false;
   mesh.alwaysSelectAsActiveMesh = true;
   mesh.doNotSyncBoundingInfo = true;
-  mesh.renderingGroupId = 3;
+  // Render after the world (group 0) and sprites (group 1) without clearing depth;
+  // group 3 is reserved for the device-location marker which explicitly clears depth.
+  scene.setRenderingAutoClearDepthStencil(2, false, false, false);
+  mesh.renderingGroupId = 2;
   mesh.setEnabled(false);
 
   let view: SunLensFlareView | null = null, disposed = false;
@@ -158,7 +162,7 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
   const readback = new Uint8Array(4);
   let checkingResources = false;
   const right = new Vector3(), up = new Vector3(), direction = new Vector3();
-  const cameraInverse = new Matrix(), viewProjection = new Matrix();
+  const cameraInverse = new Matrix(), viewProjection = new Matrix(), savedProjection = new Matrix();
   const positions = new Float32Array(5 * 12), colors = new Float32Array(5 * 12), uvs = new Float32Array(5 * 8);
   const indices: number[] = [];
   const inset = 0.5 / SUN_LENS.imageSize;
@@ -192,8 +196,30 @@ export function createSunLensFlare(options: SunLensFlareOptions) {
 
   function resourcesReady(): boolean {
     checkingResources = true;
+    const internal = scene as unknown as { _intermediateRendering?: boolean };
+    const wasIntermediate = internal._intermediateRendering;
+    const active = scene.activeCamera;
+    let hasSavedProjection = false;
+    let savedUpdateFlag = -1;
+    if (probing && active) {
+      const projectionMatrix = active.getProjectionMatrix();
+      savedProjection.copyFrom(projectionMatrix);
+      savedUpdateFlag = projectionMatrix.updateFlag;
+      hasSavedProjection = true;
+    }
+    if (probing) internal._intermediateRendering = true;
     try { return mesh.isReady(true) && (!probing || (reduce.isReady() && target.isReadyForRendering())); }
-    finally { checkingResources = false; }
+    finally {
+      if (probing) internal._intermediateRendering = wasIntermediate;
+      checkingResources = false;
+      if (hasSavedProjection && active && scene.activeCamera === active) {
+        const current = active.getProjectionMatrix();
+        if (current.updateFlag !== savedUpdateFlag) {
+          current.copyFrom(savedProjection);
+          scene.setTransformMatrix(active.getViewMatrix(), current);
+        }
+      }
+    }
   }
 
   // Compilation is polled without drawing, with bounded backoff and a finite

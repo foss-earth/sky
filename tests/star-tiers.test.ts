@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FreeCamera, NullEngine, Scene, Vector3 } from "@babylonjs/core";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { HOST_MAP_PARAMETERS } from "./host-settings.js";
 import { createSkyRuntime, type SkyRuntime } from "../src/babylon/createSkyRuntime.js";

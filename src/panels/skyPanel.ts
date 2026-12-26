@@ -1,7 +1,7 @@
 import type { SkyPanelUiPorts, SkyPanelRefreshPort, SkyPanelStorageOptions } from "./ports.js";
 import { createStarExposureCurve } from "./starExposureCurve.js";
 import { SKY_TAB } from "../settings.js";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { HOUR_MS, solarDayStartMs } from "../solarDay.js";
 import { solarPosition } from "../solarPosition.js";
 import { TIME_PARAMETER_IDS, clockTime, instantInUse, isoDate, solarMinuteMs } from "../time.js";

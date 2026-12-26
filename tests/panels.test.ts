@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
-import { createHelpTooltip, createIconButton, createChoiceGroup, checkChoice } from "@g-ai/3d-ui/browser";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
+import { createHelpTooltip, createIconButton, createChoiceGroup, checkChoice } from "@g-ai/tabs-ui/browser";
 import { SKY_PARAMETERS, SKY_SECTION_TITLES } from "../src/settings.js";
 import { fixedTimeValues, instantInUse } from "../src/time.js";
 import { DAY_MS, HOUR_MS, solarClockMs, solarDayStartMs } from "../src/solarDay.js";

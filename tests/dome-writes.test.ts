@@ -1,6 +1,6 @@
 import { FreeCamera, Matrix, NullEngine, Scene, Vector3, VertexBuffer, type DirectionalLight, type Mesh } from "@babylonjs/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { createSkyEvaluationState, type SkyEvaluationResult } from "../src/skyEvaluation.js";
 import type { SkyEvaluator, SkyEvaluatorStatus } from "../src/skyEvaluationWorker.js";

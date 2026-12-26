@@ -557,7 +557,10 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
     );
   }
 
-  const cameraObserver = scene.onActiveCameraChanged.add(() => reconcile());
+  const cameraObserver = scene.onActiveCameraChanged.add(() => {
+    if (scene._isInIntermediateRendering()) return;
+    reconcile();
+  });
   const resizeObserver = engine.onResizeObservable.add(() => pass?.markTextureDirty());
   const endFrameObserver = engine.onEndFrameObservable.add(() => dispatchHistogramIfDue());
 

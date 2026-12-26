@@ -1,6 +1,6 @@
 import { Matrix, FreeCamera, NullEngine, Scene, Vector3 } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { bindSkyReadingsAndNotes, createSkyRuntime, type GroundLightProbeOptions, type NightLightsOptions, type SkyRuntime, type SkyRuntimeOptions } from "../src/babylon/index.js";
 import { adaptEv100, ev100ForIlluminance, luminance } from "../src/skyState.js";

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { FreeCamera, Matrix, NullEngine, Quaternion, Scene, Vector3, VertexBuffer, type Mesh } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import type { Atmosphere, Rgb } from "../src/atmosphere.js";
 import { SKY_PARAMETERS } from "../src/settings.js";
 import { observerAt, PHOTOMETRY } from "../src/skyState.js";
@@ -93,6 +93,7 @@ describe("star field", () => {
     const engine = new NullEngine(); engines.push(engine); const scene = new Scene(engine);
     const field = createStarField(scene, { clock: () => 0 });
     const mesh = scene.getMeshByName("sky-stars") as Mesh;
+    expect(mesh.ignoreCameraMaxZ).toBe(false);
 
     expect(field.update(sky.view(sky.below))).toEqual({
       stars: 0, updateMs: 0, visible: false, loadedStars: 9096, gpuBytes: 0, effectiveMagnitudeLimit: -Infinity,
@@ -118,6 +119,7 @@ describe("star field", () => {
     const [skipped, fresh] = [new Scene(engine), new Scene(engine)].map(scene => ({ scene, field: createStarField(scene, { clock: () => 0 }) }));
     const drawn = (scene: Scene) => {
       const mesh = scene.getMeshByName("sky-stars") as Mesh;
+    expect(mesh.ignoreCameraMaxZ).toBe(false);
       return {
         enabled: mesh.isEnabled(false),
         positions: mesh.getVerticesData(VertexBuffer.PositionKind) ? Array.from(mesh.getVerticesData(VertexBuffer.PositionKind)!) : null,
@@ -147,6 +149,7 @@ describe("star field", () => {
     const engine = new NullEngine(); engines.push(engine); const scene = new Scene(engine);
     const field = createStarField(scene, { clock: () => 0 });
     const mesh = scene.getMeshByName("sky-stars") as Mesh;
+    expect(mesh.ignoreCameraMaxZ).toBe(false);
 
     // Dark night: full 8,404 stars up to limitingMagnitude 6.5.
     const scaleForLimit = (targetVisibleMag: number) => sky.least * 10 ** (0.4 * (targetVisibleMag - (-1.46)));

@@ -46,8 +46,8 @@ import {
   type ToneOperator,
 } from "../exposure/exposureModel.js";
 import { createExposurePass, type ExposurePass, type ExposurePassCost } from "./createExposurePass.js";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
-import { isNumberRange } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import { isNumberRange } from "@g-ai/tabs-ui/settings";
 import { ATMOSPHERE, createAtmosphere, createAtmosphereFromTables, type Atmosphere, type Rgb } from "../atmosphere.js";
 import type { SkyEvaluationRequest, SkyEvaluationResult } from "../skyEvaluation.js";
 import type { StarAtmosphereResult, StarEvaluationRequest } from "../starAtmosphere.js";

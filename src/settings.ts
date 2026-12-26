@@ -1,5 +1,5 @@
-import type { ParameterSpec, ParameterValue, SettingsRegistry } from "@g-ai/3d-ui/settings";
-import { isNumberRange } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec, ParameterValue, SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import { isNumberRange } from "@g-ai/tabs-ui/settings";
 import {
   EXPOSURE_PRESETS,
   matchExposurePreset,

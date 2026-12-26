@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { DEFAULT_NIGHT_LIGHTS_EXPOSURE_CURVE } from "../skyState.js";
 import { createExposureCurve, type ExposureCurveHandle } from "./exposureCurve.js";
 
