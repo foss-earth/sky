@@ -22,6 +22,9 @@ import {
   type SubMesh,
   type UniformBuffer,
 } from "@babylonjs/core";
+import { DOME_RADIUS_METERS, SkyDomeDepth } from "./skyDepth.js";
+import { createSunPaths } from "./createSunPaths.js";
+import type { SkyTimeControl, SkyTimePreview } from "../time.js";
 import { syncExposurePresetChange, type NightLightsExposureMode, type SkyModel, type StarExposureMode } from "../settings.js";
 import { cloudSunTransmittance, createCloudLayers, type CloudLayersRenderer, type SkyClouds } from "./createCloudLayers.js";
 import { createPrecipitation, type PrecipitationRenderer, type SkyPrecipitation } from "./createPrecipitation.js";
@@ -65,7 +68,7 @@ import { createNightLights, type NightLights, type NightLightsOptions, type Nigh
 import { createStarField, STAR_FADE_HEADROOM_MAG, starImageMean, starPixelAngleChanged, starsCouldShow, visibleStarMagnitudeLimit, type StarField, type StarFieldCost } from "./createStarField.js";
 import { cleanupAll } from "./cleanup.js";
 import { DISPLAY_GAMMA, RAD_TO_DEG } from "../units.js";
-import { AERIAL_CAMERA_LUT_LAYOUT, buildAerialCameraLut, buildAerialStaticLuts, type AerialCameraLut, type AerialStaticLuts } from "../aerialPerspective.js";
+import { AERIAL_CAMERA_LUT_LAYOUT, buildAerialCameraLut, buildAerialStaticLuts, type AerialCameraLut, type AerialCameraLutScratch, type AerialStaticLuts } from "../aerialPerspective.js";
 import type { SkyTerrainPorts, NightTilePorts, TerrainAerialPerspective, TerrainFog, TerrainLighting, TerrainNightLighting, TerrainSurfaceLighting } from "./ports.js";
 import type { SkyEcefToGeodetic } from "../skyState.js";
 import { createSunLensFlare } from "./createSunLensFlare.js";
@@ -84,36 +87,6 @@ import { sunHorizonWeight, type LensFlareState } from "./lensFlareModel.js";
  * already divided, so nothing in the scene that is not physical, such as a
  * marker or a compass, changes brightness with the hour.
  */
-
-/** Large enough to preserve the dome's angular geometry when the scene uses large world coordinates. */
-const DOME_RADIUS_METERS = 1e10;
-
-/** Keep the dome behind terrain using the same projection and depth range as that terrain. */
-class SkyDomeDepth extends MaterialPluginBase {
-  constructor(material: StandardMaterial) {
-    super(material, "SkyDomeDepth", 100, undefined, true, true);
-  }
-
-  override isCompatible(language: ShaderLanguage): boolean {
-    return language === ShaderLanguage.GLSL || language === ShaderLanguage.WGSL;
-  }
-
-  override getCustomCode(shaderType: string, language = ShaderLanguage.GLSL): { [pointName: string]: string } | null {
-    if (shaderType !== "vertex") return null;
-    const position = language === ShaderLanguage.WGSL ? "vertexOutputs.position" : "gl_Position";
-    return { CUSTOM_VERTEX_MAIN_END: `
-      #ifdef USE_REVERSE_DEPTHBUFFER
-        #ifdef IS_NDC_HALF_ZRANGE
-          ${position}.z = 0.0;
-        #else
-          ${position}.z = -${position}.w;
-        #endif
-      #else
-        ${position}.z = ${position}.w;
-      #endif
-    ` };
-  }
-}
 
 /** The least sine of elevation the dome's fog is found at: 0.6°, past which the Earth's curvature bounds the path. */
 const SKY_FOG_LEAST_SINE = "0.01";
@@ -373,7 +346,7 @@ export interface SkyGroundLight {
   cosOuter: number;
 }
 
-export interface SkyRuntime {
+export interface SkyRuntime extends SkyTimeControl {
   /** Brings the sky up to date for the frame about to be drawn. Does nothing while nothing has moved. */
   update(): void;
   /** The sky as last computed, or null while the model is off or no viewpoint is known. */
@@ -589,6 +562,11 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
 
   const listeners = new Set<(environment: SkyEnvironment | null) => void>();
   let environment: SkyEnvironment | null = null;
+  let timePreview: SkyTimePreview | null = null;
+  let sunPaths: ReturnType<typeof createSunPaths> | null = null;
+  // Keep the final, possibly still in-flight, result on the direct exposure
+  // path until it has actually replaced the previous sky.
+  let pendingTime: number | null = null;
   let lensFlare: ReturnType<typeof createSunLensFlare> | null = null;
   const offFlare: LensFlareState = { mode: "off", status: "ready", sources: [], settled: true };
   let lighting = false;
@@ -603,8 +581,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     staticLuts: AerialStaticLuts;
     cameraLut: AerialCameraLut;
     lutTexture: RawTexture;
-    reuseFlight: { halfData?: Uint16Array; floatData?: Float32Array };
-    reuseOrbit: { halfData?: Uint16Array; floatData?: Float32Array };
+    reuseFlight: AerialCameraLutScratch;
+    reuseOrbit: AerialCameraLutScratch;
     gpuBytes: number;
     buildMs: number;
   } | null = null;
@@ -760,7 +738,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   const STALE_BASE_EV = 0.1;
 
   function handleHistogramReadback(bins: Uint32Array, frameEvBase: number): void {
-    if (disposed || model() === "off") return;
+    if (disposed || pendingTime !== null || model() === "off") return;
     const req = requestedPipeline();
     if (req === "legacy" || req === "analytical") return;
     const pattern = meterPattern();
@@ -843,7 +821,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       exposureSyncScratch.nakaExponent = readNumber("sky.exposure.nakaExponent", 0.85);
       exposureSyncScratch.scotopicStrength = readNumber("sky.exposure.scotopicStrength", 0.35);
       exposureSyncScratch.meterHz = readNumber("sky.exposure.meterHz", 15);
-      exposureSyncScratch.meteringActive = wantsGpu && settings.get("sky.exposure.mode") !== "fixed";
+      exposureSyncScratch.meteringActive = wantsGpu && pendingTime === null && settings.get("sky.exposure.mode") !== "fixed";
       exposureSyncScratch.lampBoost = sceneLampBoost;
       exposurePass.sync(exposureSyncScratch);
     }
@@ -964,7 +942,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   };
   /** With the clock running, one frame is asked for each time the Sun has moved the recompute angle. */
   const scheduleClock = (): void => {
-    if (timer !== null || disposed || model() === "off" || settings.get("sky.time.mode") !== "now" || isHidden()) return;
+    if (timer !== null || disposed || timePreview || model() === "off" || settings.get("sky.time.mode") !== "now" || isHidden()) return;
     const seconds = number("sky.update.sunAngle") / SUN_DEGREES_PER_SECOND;
     timer = timers.set(() => {
       timer = null;
@@ -976,6 +954,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
   };
 
   function instant(): number {
+    if (timePreview) return timePreview.utcMs;
     if (settings.get("sky.time.mode") !== "fixed") {
       settings.setNote("sky.time.date", null);
       return now();
@@ -1450,12 +1429,15 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     const wasLighting = lighting;
     const previousDirect = directLight;
     const previousSky = skyLight;
+    const previousPaths = sunPaths;
+    sunPaths = null;
     const previousBackground = backgroundBefore;
     const ownedBackground = backgroundSet;
     directLight = null;
     skyLight = null;
     lighting = false;
     environment = null;
+    pendingTime = null;
     illumination = null;
     lastSunLocal = null;
     lastMoonLocal = null;
@@ -1494,6 +1476,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       stopTimer,
       () => previousDirect?.dispose(),
       () => previousSky?.dispose(),
+      () => previousPaths?.dispose(),
       disposeDome,
       disposeStars,
       () => {
@@ -2155,21 +2138,15 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     }
   }
 
-  function update(): void {
-    if (disposed) return;
-    const kind = model();
-    if (kind === "off") {
-      if (lighting || environment || directLight) turnOff(true);
-      evaluate = true;
-      return;
-    }
-    const world = options.getWorldMatrix();
-    const observer = viewpoint(world);
-    if (!observer) return;
+  function prepareIllumination(kind: Exclude<SkyModel, "off">, observer: SkyObserver): [number, number, number] {
     const utcMs = instant();
     const angle = number("sky.update.sunAngle");
     const withMoon = moonMode() !== "off";
-    if (!ephemeris || Math.abs(utcMs - ephemeris.utcMs) > ((angle * EPHEMERIS_SHARE) / SUN_DEGREES_PER_SECOND) * 1000) {
+    // The normal clock can accumulate sub-threshold motion. A commanded
+    // minute must never be lost to that threshold, even with a coarse step.
+    const fixed = timePreview !== null || settings.get("sky.time.mode") === "fixed";
+    if (fixed && ephemeris?.utcMs !== utcMs) evaluate = true;
+    if (!ephemeris || (fixed && evaluate) || Math.abs(utcMs - ephemeris.utcMs) > ((angle * EPHEMERIS_SHARE) / SUN_DEGREES_PER_SECOND) * 1000) {
       ephemeris = solarEphemeris(utcMs);
       lunar = withMoon ? lunarEphemeris(utcMs, ephemeris) : null;
     } else if (withMoon && !lunar) {
@@ -2269,6 +2246,48 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       evaluate = false;
       present = true;
     }
+    return sunEcef;
+  }
+
+  function setTimePreview(next: SkyTimePreview | null): void {
+    if (disposed || (!next && !timePreview)) return;
+    const previous = timePreview;
+    timePreview = next;
+    const kind = model();
+    if (kind === "off") return;
+    if (!next) {
+      const target = instant();
+      pendingTime = settings.get("sky.time.mode") === "fixed" && environment?.illumination.utcMs !== target ? target : null;
+      if (target !== ephemeris?.utcMs) evaluate = true;
+    } else {
+      if (!previous) stopTimer();
+      if (next.utcMs !== ephemeris?.utcMs) {
+        pendingTime = next.utcMs;
+        // Give the worker the interval *before* the next frame. Its single
+        // waiting slot coalesces further input while a job is outstanding.
+        // Page evaluation and all presentation remain frame-owned.
+        if (evaluator && presentedObserver) prepareIllumination(kind, presentedObserver);
+        else evaluate = true;
+      } else if (next.active === previous?.active) return;
+    }
+    options.requestRender();
+  }
+
+  function update(): void {
+    if (disposed) return;
+    const kind = model();
+    if (kind === "off") {
+      if (lighting || environment || directLight) turnOff(true);
+      evaluate = true;
+      return;
+    }
+    const world = options.getWorldMatrix();
+    const observer = viewpoint(world);
+    if (!observer) return;
+    const sunEcef = prepareIllumination(kind, observer);
+    const adjustingTime = pendingTime !== null;
+    const timeChanged = adjustingTime && illumination?.utcMs !== environment?.illumination.utcMs;
+    if (!timePreview && illumination?.utcMs === pendingTime) pendingTime = null;
     // Stage 1-4 photometric exposure pipeline (or Legacy A/B bypass).
     let needsExposureRender = false;
     if (illumination) {
@@ -2311,7 +2330,10 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         };
       } else {
         const frustumInfo = cameraFrustum(world, observer.altitudeMeters);
+        // Twilight changes by many stops over a few dial steps. Meter this
+        // instant immediately, never a histogram of an earlier time of day.
         const teleported = !adaptationState
+          || timeChanged
           || pipeChanged
           || snapExposureNext
           || (frustumInfo !== null && isCameraTeleport(lastCameraPose, frustumInfo.pose));
@@ -2360,7 +2382,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
           }
         }
 
-        const useGpu = (effectivePipe === "hdr-gpu" || effectivePipe === "ldr-gpu")
+        const useGpu = !adjustingTime && (effectivePipe === "hdr-gpu" || effectivePipe === "ldr-gpu")
           && latestGpuReading !== null
           && latestGpuReading.poseEpoch === poseEpoch
           && latestGpuReading.pattern === pattern
@@ -2505,7 +2527,10 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       if (world) lastWorldM.set(world.m);
       if (stars && !isRigidWorld(world)) present = true;
     }
-    updateNightLights(observer, [sunEcef[0], sunEcef[1], sunEcef[2]]);
+    // While the worker catches up, keep the azimuth and elevation on the
+    // same instant as the dome radiance and the actual marker.
+    const shownSun = adjustingTime && illumination ? illumination.sunDirection : sunEcef;
+    updateNightLights(observer, shownSun);
     if (present) {
       present = false;
       show(kind);
@@ -2557,9 +2582,13 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     }
     // Keep the dome and star field aligned with the current camera and floating world
     // on the GPU without rebuilding or uploading vertex buffers.
-    orientDome(observer, sunEcef, world);
+    orientDome(observer, shownSun, world);
+    if (kind === "dome" && timePreview && illumination && pixelAngle() > 0) {
+      sunPaths ??= createSunPaths(scene);
+      sunPaths.update(illumination, timePreview, pixelAngle(), world, worldChanged);
+    } else sunPaths?.hide();
     stars?.orient(isRigidWorld(world) ? world : null);
-    const aerialSun = observer.altitudeMeters >= ATMOSPHERE.thicknessMeters ? sunEcef : illumination?.sunDirection ?? sunEcef;
+    const aerialSun = observer.altitudeMeters >= ATMOSPHERE.thicknessMeters ? shownSun : illumination?.sunDirection ?? shownSun;
     updateAerialView(observer, aerialSun, world);
     updateFogView(observer, world);
     updateWeatherEffects(observer, aerialSun, world, kind);
@@ -2841,7 +2870,15 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     if (disposed) return;
     syncExposurePresetChange(settings, changed, presetSyncGuard);
     let wanted = false;
-    for (const id of EVALUATED_IDS) if (changed.has(id)) { evaluate = true; wanted = true; }
+    for (const id of EVALUATED_IDS) if (changed.has(id)) {
+      // Saving the last preview already being evaluated needs no second job.
+      if (id.startsWith("sky.time.")) {
+        if (timePreview) continue;
+        pendingTime = null;
+      }
+      evaluate = true;
+      wanted = true;
+    }
     for (const id of PRESENTED_IDS) if (changed.has(id)) { present = true; wanted = true; }
     for (const id of NIGHT_LOADING_IDS) if (changed.has(id) && nightLights) wanted = true;
     if (changed.has("sky.time.mode") || changed.has("sky.update.sunAngle") || changed.has("sky.model")) stopTimer();
@@ -2861,6 +2898,8 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
 
   return {
     update,
+    setTimePreview,
+    getPresentedUtcMs: () => environment?.illumination.utcMs ?? null,
     getEnvironment: () => environment && ({
       ...environment,
       lensFlare: lensFlare?.getState() ?? environment.lensFlare,

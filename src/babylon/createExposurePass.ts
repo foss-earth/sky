@@ -163,7 +163,7 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
   let passDefines = "";
   let generation = 0;
 
-  let config: ExposurePassConfig = {
+  const config: ExposurePassConfig = {
     enabled: false,
     pipeline: "hdr-gpu",
     toneOperator: "naka-rushton",
@@ -540,8 +540,8 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
           staging.unmap();
           inFlight = false;
           cost.readbackLatencyMs = Math.max(0, clock() - submitStartMs);
-          if (!disposed && !suspended && capturedGeneration === generation) {
-            onHistogram(readbackBins, frameEvBase);
+          if (!disposed && !suspended && config.meteringActive) {
+            if (capturedGeneration === generation) onHistogram(readbackBins, frameEvBase);
             if (pendingMeter) {
               pendingMeter = false;
               options.requestFrame?.();
@@ -567,6 +567,13 @@ export function createExposurePass(options: ExposurePassOptions): ExposurePass {
   return {
     sync(next) {
       if (disposed) return;
+      if (config.meteringActive && !next.meteringActive) {
+        // A readback from before a time adjustment must not become the
+        // exposure for the newly selected sky when metering resumes.
+        generation++;
+        clearTrailing();
+        lastDispatchMs = -Infinity;
+      }
       const structuralChanged =
         config.enabled !== next.enabled
         || config.pipeline !== next.pipeline

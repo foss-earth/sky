@@ -993,6 +993,21 @@ interface CameraLutStep {
   reaching: Rgb;
 }
 
+/** Keep the two buffers and the optical paths together. Altitude or
+ * aerosol changes invalidate the paths. A moving Sun only changes the light
+ * sources sampled along them. */
+export interface AerialCameraLutScratch {
+  halfData?: Uint16Array;
+  floatData?: Float32Array;
+  rays?: {
+    altitudeMeters: number;
+    aerosolOpticalDepth: number;
+    halfData: Uint16Array;
+    floatData: Float32Array;
+    steps: CameraLutStep[][];
+  };
+}
+
 export interface AerialCameraLut {
   readonly width: number;
   readonly height: number;
@@ -1039,7 +1054,7 @@ export function buildAerialCameraLut(
   staticLuts: AerialStaticLuts,
   illumination: Pick<SkyIllumination, "observer" | "sunElevationDeg">,
   clock: () => number = () => performance.now(),
-  reuse?: { halfData?: Uint16Array; floatData?: Float32Array },
+  reuse?: AerialCameraLutScratch,
 ): AerialCameraLut {
   const started = clock();
   const NDIST = AERIAL_CAMERA_LUT_LAYOUT.distSlices;
@@ -1071,10 +1086,16 @@ export function buildAerialCameraLut(
   const sunT: Rgb = [0, 0, 0];
   const psi: Rgb = [0, 0, 0];
   const oneHalf = float32ToFloat16(1);
-  const steps: CameraLutStep[] = Array.from({ length: NDIST - 1 }, () => ({
+  const createSteps = (): CameraLutStep[] => Array.from({ length: NDIST - 1 }, () => ({
     mid: 0, inverseRadius: 0, heightCoordinate: 0, minSunCosine: 0, inverseSunSpan: 0,
     directShadowCosine: 0, mie: 0, rayleigh: [0, 0, 0], reaching: [0, 0, 0],
   }));
+
+  const rays = reuse?.rays;
+  const pathsCurrent = rays?.altitudeMeters === altitudeMeters && rays.aerosolOpticalDepth === staticLuts.aerosolOpticalDepth
+    && rays.halfData === halfData && rays.floatData === floatData;
+  const rows = rays?.steps ?? [];
+  const singleRow = reuse ? null : createSteps();
 
   const writeTexel = (band: number, row: number, col: number, r: number, g: number, b: number): void => {
     const idx = ((band * NMU + row) * NDIST + col) * 4;
@@ -1119,50 +1140,53 @@ export function buildAerialCameraLut(
       continue;
     }
 
-    const seg = clipSegmentToAtmosphere(r0, mu, muSun0, 0, 1e9);
-    const r = seg.rEnter;
-    const hStart = Math.max(0, r - RG);
-    const muStart = seg.muEnter;
-    const isDesc = clusterEnd && groundRay;
+    const steps = singleRow ?? (rows[imu] ??= createSteps());
+    if (!pathsCurrent) {
+      const seg = clipSegmentToAtmosphere(r0, mu, 0, 0, 1e9);
+      const r = seg.rEnter;
+      const hStart = Math.max(0, r - RG);
+      const muStart = seg.muEnter;
+      const isDesc = clusterEnd && groundRay;
 
-    // Extinction along a zenith ray is identical at every azimuth. Compute the
-    // geometry, density and reaching light once, then only integrate each source.
-    transmittance.fill(1);
-    writeTexel(0, imu, 0, 1, 1, 1);
-    let previous = 0;
-    for (let id = 1; id < NDIST; id++) {
-      const f = id / (NDIST - 1);
-      const s = maxLen * (isDesc ? 1 - (1 - f) * (1 - f) : f);
-      const length = s - previous;
-      const mid = previous + 0.5 * length;
-      previous = s;
+      // Extinction along a zenith ray is identical at every azimuth. Compute the
+      // geometry, density and reaching light once, then only integrate each source.
+      transmittance.fill(1);
+      writeTexel(0, imu, 0, 1, 1, 1);
+      let previous = 0;
+      for (let id = 1; id < NDIST; id++) {
+        const f = id / (NDIST - 1);
+        const s = maxLen * (isDesc ? 1 - (1 - f) * (1 - f) : f);
+        const length = s - previous;
+        const mid = previous + 0.5 * length;
+        previous = s;
 
-      const deltaR2 = mid * (2 * r * muStart + mid);
-      const rMid = Math.sqrt(Math.max(r * r + deltaR2, RG * RG));
-      const hMid = Math.max(0, hStart + deltaR2 / (rMid + r));
-      const pathR = Math.exp(-hMid * INV_RAYLEIGH_H) * length;
-      const pathM = Math.exp(-hMid * INV_MIE_H) * length;
-      const pathO = ozoneDensity(hMid) * length;
-      const sinH = Math.min(1, RG / rMid);
-      const horizon = -Math.sqrt(Math.max(0, 1 - sinH * sinH));
+        const deltaR2 = mid * (2 * r * muStart + mid);
+        const rMid = Math.sqrt(Math.max(r * r + deltaR2, RG * RG));
+        const hMid = Math.max(0, hStart + deltaR2 / (rMid + r));
+        const pathR = Math.exp(-hMid * INV_RAYLEIGH_H) * length;
+        const pathM = Math.exp(-hMid * INV_MIE_H) * length;
+        const pathO = ozoneDensity(hMid) * length;
+        const sinH = Math.min(1, RG / rMid);
+        const horizon = -Math.sqrt(Math.max(0, 1 - sinH * sinH));
 
-      const step = steps[id - 1]!;
-      step.mid = seg.enter + mid;
-      step.inverseRadius = 1 / rMid;
-      step.heightCoordinate = Math.sqrt(Math.min(1, hMid * invThickness));
-      step.minSunCosine = horizon - 0.01;
-      step.inverseSunSpan = 1 / (1 - step.minSunCosine);
-      step.directShadowCosine = horizon - sinH * ATMOSPHERE.sunAngularRadius;
-      step.mie = mieScat * pathM;
-      for (let c = 0; c < 3; c++) {
-        const scatter = rayleigh[c]! * pathR;
-        const depth = scatter + mieExt * pathM + ozone[c]! * pathO;
-        const passing = Math.exp(-depth);
-        step.rayleigh[c] = scatter;
-        step.reaching[c] = transmittance[c]! * (depth > 1e-6 ? (1 - passing) / depth : 1);
-        transmittance[c] *= passing;
+        const step = steps[id - 1]!;
+        step.mid = seg.enter + mid;
+        step.inverseRadius = 1 / rMid;
+        step.heightCoordinate = Math.sqrt(Math.min(1, hMid * invThickness));
+        step.minSunCosine = horizon - 0.01;
+        step.inverseSunSpan = 1 / (1 - step.minSunCosine);
+        step.directShadowCosine = horizon - sinH * ATMOSPHERE.sunAngularRadius;
+        step.mie = mieScat * pathM;
+        for (let c = 0; c < 3; c++) {
+          const scatter = rayleigh[c]! * pathR;
+          const depth = scatter + mieExt * pathM + ozone[c]! * pathO;
+          const passing = Math.exp(-depth);
+          step.rayleigh[c] = scatter;
+          step.reaching[c] = transmittance[c]! * (depth > 1e-6 ? (1 - passing) / depth : 1);
+          transmittance[c] *= passing;
+        }
+        writeTexel(0, imu, id, ...transmittance);
       }
-      writeTexel(0, imu, id, ...transmittance);
     }
 
     const centre = mu * muSun0;
@@ -1200,6 +1224,9 @@ export function buildAerialCameraLut(
     }
   }
 
+  if (reuse && !pathsCurrent) {
+    reuse.rays = { altitudeMeters, aerosolOpticalDepth: staticLuts.aerosolOpticalDepth, halfData, floatData, steps: rows };
+  }
   return {
     width: NDIST,
     height,

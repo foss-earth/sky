@@ -2,6 +2,7 @@ import { FreeCamera, Matrix, Mesh, NullEngine, Scene, Vector3, VertexBuffer } fr
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
+import { fixedTimeValues } from "../src/time.js";
 import { createSkyRuntime, type SkyRuntime, type SkyRuntimeOptions } from "../src/babylon/index.js";
 import { createSkyEvaluationState, type SkyEvaluationRequest, type SkyEvaluationResult } from "../src/skyEvaluation.js";
 import type { SkyEvaluator, SkyEvaluatorStatus } from "../src/skyEvaluationWorker.js";
@@ -63,6 +64,77 @@ const drawn = (scene: Scene) => {
 };
 
 describe("Sky runtime with its evaluation away from the page", () => {
+  it("starts dial work before the frame, presents only finished instants and saves the last minute without another job", async () => {
+    const away = inProcess(true), h = harness({ evaluator: away.evaluator });
+    h.settings.set("sky.update.sunAngle", 5);
+    h.sky.update();
+    expect(h.sky.getPresentedUtcMs()).toBeNull();
+    away.answer();
+    await settle();
+    h.sky.update();
+    const start = h.sky.getPresentedUtcMs()!;
+    const before = drawn(h.scene).rotation;
+    const preview = (minute: number) => h.sky.setTimePreview({ utcMs: start + minute * 60_000, active: "time", zoneAt: null });
+    preview(1);
+    expect(away.sent.map(job => job.ephemeris.utcMs)).toEqual([start, start + 60_000]);
+    preview(10);
+    preview(18);
+    h.sky.update();
+    expect(away.sent).toHaveLength(2);
+    expect(h.sky.getPresentedUtcMs()).toBe(start);
+    expect(drawn(h.scene).rotation).toEqual(before);
+    expect(h.scene.getMeshByName("sky-sun-paths")?.isEnabled()).toBe(true);
+    away.answer();
+    await settle();
+    expect(h.sky.getPresentedUtcMs()).toBe(start);
+    h.sky.update();
+    expect(h.sky.getPresentedUtcMs()).toBe(start + 60_000);
+    const target = start + 18 * 60_000;
+    expect(away.sent[2].ephemeris.utcMs).toBe(target);
+    h.settings.setMany(fixedTimeValues(target));
+    h.sky.setTimePreview(null);
+    h.sky.update();
+    expect(h.scene.getMeshByName("sky-sun-paths")?.isEnabled()).toBe(false);
+    away.answer();
+    await settle();
+    h.sky.update();
+    expect(h.sky.getPresentedUtcMs()).toBe(target);
+    expect(h.sky.getEnvironment()!.ev100).toBeCloseTo(h.sky.getEnvironment()!.exposure.evTarget, 6);
+    expect(away.sent).toHaveLength(3);
+    h.settings.set("sky.model", "off");
+    h.sky.update();
+    expect(h.scene.getMeshByName("sky-sun-paths")).toBeNull();
+    expect(h.sky.getPresentedUtcMs()).toBeNull();
+  });
+
+  it("reuses one pair of depth-tested guides and exchanges the solid and dashed strokes with the active ring", () => {
+    const h = harness();
+    const utcMs = Date.UTC(2026, 9, 17, 12);
+    h.settings.setMany(fixedTimeValues(utcMs));
+    h.sky.update();
+    expect(h.scene.getMeshByName("sky-sun-paths")).toBeNull();
+    h.sky.setTimePreview({ active: "time", utcMs, zoneAt: null });
+    h.sky.update();
+    const mesh = h.scene.getMeshByName("sky-sun-paths") as Mesh;
+    const solidSegments = () => {
+      const uvs = mesh.getVerticesData(VertexBuffer.UVKind)!;
+      return Array.from({ length: mesh.subMeshes[0].indexCount / 6 }, (_, i) => uvs[i * 8] === uvs[i * 8 + 4]);
+    };
+    const time = solidSegments();
+    expect(time[0]).toBe(true);
+    expect(time.at(-1)).toBe(false);
+    expect(mesh.isPickable).toBe(false);
+    h.sky.setTimePreview({ active: "date", utcMs, zoneAt: null });
+    h.sky.update();
+    expect(h.scene.getMeshByName("sky-sun-paths")).toBe(mesh);
+    expect(solidSegments()).toEqual(time.map(solid => !solid));
+    h.sky.setTimePreview(null);
+    h.sky.update();
+    expect(mesh.isEnabled()).toBe(false);
+    h.sky.dispose();
+    expect(mesh.isDisposed()).toBe(true);
+  });
+
   it("presents an orbital jump in the same frame and never reapplies the old worker result", async () => {
     const away = inProcess(true);
     let height = 420_000;

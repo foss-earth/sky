@@ -1,4 +1,4 @@
-/* Date and time: two dials in a paragraph grid, side by side where the tab is wide enough and one under the other where not. */
+/* Date and time uses a shared centre and an independent track for each cycle. */
 .foss-earth-sky-tab,
 .foss-earth-date-time-tab {
   display: grid;
@@ -13,4 +13,240 @@
 /* "Now: Sun 12.3° up · bearing 213° [clock] [?]": the line keeps its width so the actions follow it. */
 .foss-earth-sky-sun > .foss-earth-sky-sun__line {
   flex: 0 1 auto;
+}
+
+/* A radial version of the shared value-in-use marker. The dial track has
+   radius 46 in a 140-unit viewBox. Only the hand rotates. */
+.foss-earth-dial__actual {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.foss-earth-dial__actual .foss-earth-track__in-use {
+  top: calc(50% - 100% * 46 / 140);
+  left: 50%;
+  height: var(--dial-marker-height, 20px);
+  transform: translate(-50%, -50%);
+}
+
+.foss-earth-date-time {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  --dial-label-outline: rgba(2, 6, 23, 0.94);
+}
+
+:root[data-theme="light"] .foss-earth-date-time,
+[data-theme="light"] .foss-earth-date-time {
+  --dial-label-outline: rgba(255, 255, 255, 0.96);
+}
+
+.foss-earth-date-time .foss-earth-date-time__dials {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  place-items: center;
+  box-sizing: border-box;
+  width: min(100%, 360px);
+  aspect-ratio: 1;
+  justify-self: center;
+  container-type: inline-size;
+  isolation: isolate;
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+}
+
+.foss-earth-date-time__dials > * {
+  grid-area: 1 / 1;
+}
+
+.foss-earth-date-time__dials > :last-child {
+  place-self: start end;
+  margin: 3px;
+}
+
+.foss-earth-date-time__dials .foss-earth-dial {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  /* The two square faces overlap. Only the rings and their marks take input. */
+  pointer-events: none;
+}
+
+.foss-earth-date-time__dials .foss-earth-dial__edge,
+.foss-earth-date-time__dials .foss-earth-dial__arcs path,
+.foss-earth-date-time__dials .foss-earth-dial__tick {
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.foss-earth-date-time__dials .foss-earth-dial__knob {
+  pointer-events: all;
+}
+
+/* Place mark labels inside each coloured ring (r=61 -> r=46) with an
+   opposite-colour outline so they stay legible over both dark night and bright sun. */
+.foss-earth-date-time__dials .foss-earth-dial__label {
+  transform-origin: 70px 70px;
+  transform: scale(0.7541);
+  paint-order: stroke fill;
+  stroke: var(--dial-label-outline);
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.foss-earth-date-time__dials .foss-earth-date-time__time {
+  width: 120%;
+  --dial-marker-height: 10cqi;
+}
+.foss-earth-date-time__time .foss-earth-dial__label {
+  font-size: 6.2px;
+  stroke-width: 1.9px;
+}
+.foss-earth-date-time__time .foss-earth-dial__arcs path {
+  stroke-width: 12;
+}
+.foss-earth-date-time__time .foss-earth-dial__edge {
+  stroke-width: 11;
+}
+.foss-earth-date-time__time .foss-earth-dial__knob {
+  r: 5px;
+  stroke-width: 1;
+}
+.foss-earth-date-time__time .foss-earth-dial__mark-hit {
+  transform-origin: 70px 70px;
+  transform: scale(0.90);
+  stroke-width: 6.5;
+}
+.foss-earth-date-time__time .foss-earth-dial__mark-tick {
+  transform-origin: 70px 70px;
+  transform: scale(0.99);
+  stroke-width: 1.1;
+}
+.foss-earth-date-time__time .foss-earth-dial__ticks {
+  transform-origin: 70px 70px;
+  transform: scale(1.015);
+}
+.foss-earth-date-time__time .foss-earth-dial__tick {
+  stroke-width: 0.7;
+}
+.foss-earth-date-time__time .foss-earth-dial__tick.is-major {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scale(0.72);
+  stroke-width: 1.4;
+}
+.foss-earth-date-time__dials .foss-earth-date-time__year {
+  width: 70%;
+  --dial-marker-height: 9.2cqi;
+}
+.foss-earth-date-time__year .foss-earth-dial__label {
+  font-size: 8.6px;
+  stroke-width: 2.6px;
+}
+.foss-earth-date-time__year .foss-earth-dial__knob {
+  r: 7.8px;
+}
+.foss-earth-date-time__dials .foss-earth-dial__knob:focus-visible {
+  stroke-width: 2;
+}
+.foss-earth-date-time__dials .foss-earth-dial__readout {
+  gap: 0;
+}
+.foss-earth-date-time__dials .foss-earth-dial__field {
+  padding: 1px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+.foss-earth-date-time__dials .foss-earth-dial__field--time {
+  font-size: 7.8cqi;
+}
+.foss-earth-date-time__dials .foss-earth-dial__field--date {
+  font-size: 4.05cqi;
+  width: 6.4em;
+}
+.foss-earth-date-time__dials .foss-earth-dial__button {
+  place-self: end start;
+  margin: 4px;
+}
+.foss-earth-date-time__dials .foss-earth-dial__button + .foss-earth-dial__button {
+  justify-self: end;
+}
+
+.foss-earth-date-time__daylight {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 3px 6px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
+  font-variant-numeric: tabular-nums;
+}
+
+.foss-earth-date-time__daylight > :nth-child(2) {
+  flex: 1 1 40px;
+  max-width: 150px;
+  border-radius: 6px;
+  height: 8px;
+  box-shadow: inset 0 0 0 1px #64748b66;
+}
+
+
+/* The face takes pointer events even when the stream is thin or absent.
+   Keep the continuous paint entirely below the SVG ticks and thumb. */
+.foss-earth-date-time__surface {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  --half-width: 5.5;
+  --inside: calc((46 - var(--half-width)) / 70 * 100%);
+  --outside: calc((46 + var(--half-width)) / 70 * 100%);
+  --paint: var(--ring-gradient);
+  background: var(--paint);
+  mask-image: radial-gradient(closest-side,
+    transparent calc(var(--inside) - 0.5px), black calc(var(--inside) + 0.5px),
+    black calc(var(--outside) - 0.5px), transparent calc(var(--outside) + 0.5px));
+}
+.foss-earth-date-time__surface.is-plain {
+  --paint: #a1aab5;
+}
+.foss-earth-date-time__year .foss-earth-date-time__surface {
+  --half-width: 8;
+}
+.foss-earth-date-time__surface.is-stream {
+  background: linear-gradient(#0008, #0008), var(--paint);
+}
+.foss-earth-date-time__surface.is-stream::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--paint);
+  clip-path: var(--daylight-stream);
+}
+.foss-earth-date-time__dials .foss-earth-dial__edge {
+  stroke: transparent;
+}
+.foss-earth-date-time__year .foss-earth-dial__arcs path,
+.foss-earth-date-time__year .foss-earth-dial__edge {
+  stroke-width: 17;
+}
+.foss-earth-date-time__year .foss-earth-dial__ticks {
+  transform-origin: 70px 70px;
+  transform: scale(0.93);
+}
+.foss-earth-date-time__year .foss-earth-dial__mark-tick {
+  transform-origin: 70px 70px;
+  transform: scale(1.0);
+  stroke-width: 1.4;
+}
+.foss-earth-date-time__year .foss-earth-dial__mark-hit {
+  transform-origin: 70px 70px;
+  transform: scale(0.92);
+  stroke-width: 5;
+}
+.foss-earth-date-time__daylight[hidden] {
+  display: none;
 }

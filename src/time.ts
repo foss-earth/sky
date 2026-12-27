@@ -98,3 +98,16 @@ export function utcForCivilClockMs(clockMs: number, zone: (utcMs: number) => Clo
     ?? candidates.filter(utc => civilClockMs(utc, zone) > clockMs).sort((a,b) => civilClockMs(a, zone) - civilClockMs(b, zone))[0]
     ?? candidates[0]!;
 }
+
+/** The dial being turned and the clock the other ring holds fixed. A null zone uses apparent solar time. */
+export interface SkyTimePreview {
+  active: "time" | "date";
+  utcMs: number;
+  zoneAt: ((utcMs: number) => ClockZone) | null;
+}
+
+/** The sky owns presentation. The host can preview a command without saving every intermediate value. */
+export interface SkyTimeControl {
+  getPresentedUtcMs(): number | null;
+  setTimePreview(preview: SkyTimePreview | null): void;
+}

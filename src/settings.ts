@@ -165,6 +165,24 @@ export const SKY_PARAMETERS: readonly ParameterSpec[] = [
     home: { tab: TIME_TAB, section: "instant", level: "main" }, appliesLive: true, source: "src/panels/dateTimePanel.ts",
   },
   {
+    id: "sky.clock.timeColour", label: "Time ring colour", kind: "boolean", unit: "none",
+    default: true, defaultReason: "Sun height gives a quick guide to day, twilight and night.",
+    description: "Shade the outer ring continuously from deep blue night through violet, rose, orange and gold at sunrise and sunset to sky blue at noon. Turn off for a plain track.",
+    home: { tab: TIME_TAB, section: "instant", level: "main" }, appliesLive: true, source: "src/panels/solarRings.ts",
+  },
+  {
+    id: "sky.clock.yearColour", label: "Year ring colour", kind: "boolean", unit: "none",
+    default: true, defaultReason: "The colours show the local seasons in either hemisphere.",
+    description: "Shade the inner ring from white on the shortest days through the grey browns, ochres and yellows of dry leaves to green on the longest days. Turn off for a neutral track.",
+    home: { tab: TIME_TAB, section: "instant", level: "main" }, appliesLive: true, source: "src/panels/solarRings.ts",
+  },
+  {
+    id: "sky.clock.daylightStream", label: "Day length streamgraph", kind: "boolean", unit: "none",
+    default: true, defaultReason: "The width shows how much of each day the Sun spends above the horizon.",
+    description: "The bright ribbon fills the daylight share of the year ring. The dimmer edges show the rest of the 24 hours. Turn off for an even width.",
+    home: { tab: TIME_TAB, section: "instant", level: "main" }, appliesLive: true, source: "src/panels/solarRings.ts",
+  },
+  {
     id: "sky.time.mode",
     label: "Time",
     description: "Which instant the Sun is placed for: the device's clock, which moves the Sun as the day goes, or a set time, which never changes and so repeats a picture exactly. The Date and time tab's dials set it: Now follows the clock, and turning a dial or pressing a moment on it sets a time.",
