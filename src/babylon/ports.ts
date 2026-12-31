@@ -14,7 +14,7 @@ type Vec3 = readonly [number, number, number];
  * physical atmosphere model as the sky dome, evaluated in linear light.
  */
 export interface TerrainAerialPerspective {
-  /** RGBA16F phase-factored camera aerial LUT (32×448 in flight = 112 KiB, 32×1792 above 10 km = 448 KiB). */
+  /** Phase-factored RGBA16F atlas. 32×448 in flight, 32×1792 at altitude, 64×768 in orbit. */
   lutTexture: BaseTexture;
   /** Observer position in scene coordinates before floating-origin subtraction, m. */
   eyePosition: Vec3;
@@ -24,7 +24,8 @@ export interface TerrainAerialPerspective {
   eyeUp: Vec3;
   /** Unit vector toward the Sun in scene coordinates. */
   sunDirection: Vec3;
-  /** [builtEyeRadiusMeters, builtHorizonMu, solarIlluminanceOverWhiteDivFp16, clusterEndFlag]. */
+  /** [builtEyeRadiusMeters, builtHorizonMu, solarIlluminanceOverWhiteDivFp16, layout].
+   * Layout 0 is finite, 1 is finite with denser descending samples, 2 is orbital terrain. */
   params: readonly [number, number, number, number];
 }
 

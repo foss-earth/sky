@@ -1,4 +1,7 @@
-import { Matrix, FreeCamera, NullEngine, Scene, Vector3 } from "@babylonjs/core";
+import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera.js";
+import { NullEngine } from "@babylonjs/core/Engines/nullEngine.js";
+import { Matrix, Vector3 } from "@babylonjs/core/Maths/math.vector.js";
+import { Scene } from "@babylonjs/core/scene.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "../src/settings.js";
@@ -207,7 +210,7 @@ describe("Sky host/runtime lifecycle", () => {
     expect(low.sky.getEnvironment()!.cost.computations).toBe(computations);
   });
 
-  it("builds the amortized phase-factored camera LUT (112 KiB flight / 448 KiB orbit), skips rebuilds in vacuum orbit and updates in place within a tier", () => {
+  it("updates finite paths in place and reuses orbital terrain transfer across changes in altitude and sunlight", () => {
     let altMeters = 1_500;
     const h = harness(
       { ecefToGeodetic: () => ({ latRad: 0, lonRad: 0, altMeters }) },
@@ -236,23 +239,35 @@ describe("Sky host/runtime lifecycle", () => {
     expect(dustyAerial.lutTexture).toBe(flightAerial.lutTexture);
     expect(updateFlightSpy).toHaveBeenCalledOnce();
 
-    // Climb into orbit: switches to the 448 KiB 9-azimuth orbital LUT.
+    altMeters = 150_000;
+    h.sky.update();
+    expect(h.sky.getEnvironment()!.aerialPerspective.gpuBytes).toBe(448 * 1024);
+    expect(h.setLighting.mock.calls.at(-1)![0]?.aerial?.params[3]).toBe(1);
+
+    // Above 300 km use the camera-independent surface atlas.
     altMeters = 400_000;
     h.sky.update();
     const orbitEnv = h.sky.getEnvironment()!;
     const orbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { anisotropicFilteringLevel: number; update: (d: unknown) => void }; params: readonly number[]; eyeRadiusMeters?: number } | null }).aerial!;
-    expect(orbitEnv.aerialPerspective.gpuBytes).toBe(448 * 1024);
+    expect(orbitEnv.aerialPerspective.gpuBytes).toBe(384 * 1024);
     expect(orbitAerial.lutTexture.anisotropicFilteringLevel).toBe(1);
-    expect(orbitAerial.params[3]).toBe(1);
+    expect(orbitAerial.params[3]).toBe(2);
     const updateOrbitSpy = vi.spyOn(orbitAerial.lutTexture, "update");
 
-    // Moving further out in vacuum orbit slides rays analytically with zero LUT rebuild.
+    // Both camera motion and moving the Sun use the same texture.
     altMeters = 800_000;
+    h.settings.set("sky.time.utcHours", 23);
     h.sky.update();
     const higherOrbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: unknown; params: readonly number[]; eyeRadiusMeters?: number } | null }).aerial!;
     expect(higherOrbitAerial.lutTexture).toBe(orbitAerial.lutTexture);
     expect(higherOrbitAerial.params[0]).toBeCloseTo(6_371_000 + 400_000, 0);
     expect(higherOrbitAerial.eyeRadiusMeters).toBeCloseTo(6_371_000 + 800_000, 0);
     expect(updateOrbitSpy).not.toHaveBeenCalled();
+    h.settings.set("sky.atmosphere.aerosolOpticalDepth", 0.12);
+    h.sky.update();
+    expect(updateOrbitSpy).toHaveBeenCalledOnce();
+    altMeters = 200_000;
+    h.sky.update();
+    expect(h.setLighting.mock.calls.at(-1)![0]?.aerial?.params[3]).toBe(1);
   });
 });

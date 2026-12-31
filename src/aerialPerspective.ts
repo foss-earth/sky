@@ -957,8 +957,9 @@ export function sampleFusedStaticLutAerial(
  * Phase-factored aerial transfer uses one transmittance band and three groups
  * of physical Sun-relative azimuth samples. The view ray and Sun can only have
  * scattering cosines in [μ μs − sinθ sinθs, μ μs + sinθ sinθs].
- * The orbital table resolves the shadow boundary with more azimuths at the same
- * seven texture fetches per fragment. Camera rotations and EV never rebuild it.
+ * In orbit a terrain ray always ends at the reference sphere or its tangent.
+ * Use the distance axis for the Sun elevation there. This keeps the terminator
+ * aligned across all rows, at the same seven texture fetches per fragment.
  */
 export const AERIAL_CAMERA_LUT_LAYOUT = {
   distSlices: 32,
@@ -971,6 +972,12 @@ export const AERIAL_CAMERA_LUT_LAYOUT = {
   clusterEndAltitudeMeters: 10_000,
   /** Above this height the finer angular interpolation has its full weight. */
   fullOrbitalAzimuthAltitudeMeters: 30_000,
+  /** End of the distance-to-reference-sphere blend in the terrain shader. */
+  surfaceAltitudeMeters: 300_000,
+  surfaceSunColumns: 64,
+  surfaceRows: 48,
+  surfaceTangentRow: 31,
+  surfaceDirections: 5,
 } as const;
 
 function unitInterval(value: number): number {
@@ -1016,7 +1023,9 @@ export interface AerialCameraLut {
   readonly muH: number;
   readonly sunElevationDeg: number;
   readonly clusterEnd: boolean;
-  /** RGBA16F atlas, 112 KiB in flight or 448 KiB at altitude. */
+  /** Surface tables are independent of the original observer and Sun. */
+  readonly orbitalSurface?: boolean;
+  /** RGBA16F atlas, 112/448 KiB for finite paths or 384 KiB for orbital terrain. */
   readonly halfData: Uint16Array;
   /** Float32 mirror for deterministic CPU sampling and reference tests. */
   readonly floatData: Float32Array;
@@ -1050,25 +1059,47 @@ function cameraLutRowToMu(row: number, muH: number): number {
   return muH + t * t * (1 - muH);
 }
 
+/** From the top of the atmosphere to sea level, or to the nearest point
+ * above the limb. Both sides share the exact same grazing path at row 31.
+ * Distances along this ray are measured relative to its endpoint. */
+function orbitalSurfacePath(row: number) {
+  const { surfaceTangentRow: tangent, surfaceRows } = AERIAL_CAMERA_LUT_LAYOUT;
+  const along = RG * Math.max(0, 1 - row / tangent) ** 2;
+  const radius = RG + ATMOSPHERE.thicknessMeters * (Math.max(0, row - tangent) / (surfaceRows - 1 - tangent)) ** 2;
+  const entry = Math.sqrt((RT - radius) * (RT + radius) + along * along);
+  const length = entry - along;
+  return { radius, length, rEnter: RT, muEnter: -entry / RT, enter: -length };
+}
+
+/** Inverse of 0.5 + 0.6 q / (0.2 + |q|), dense near sunset and sunrise. */
+function surfaceSunCosine(column: number): number {
+  const s = (column / (AERIAL_CAMERA_LUT_LAYOUT.surfaceSunColumns - 1) - 0.5) / 0.6;
+  return 0.2 * s / (1 - Math.abs(s));
+}
+
 export function buildAerialCameraLut(
   staticLuts: AerialStaticLuts,
   illumination: Pick<SkyIllumination, "observer" | "sunElevationDeg">,
   clock: () => number = () => performance.now(),
   reuse?: AerialCameraLutScratch,
+  receiver: "finite" | "surface" = "finite",
 ): AerialCameraLut {
   const started = clock();
   const NDIST = AERIAL_CAMERA_LUT_LAYOUT.distSlices;
-  const NMU = AERIAL_CAMERA_LUT_LAYOUT.muRows;
   const FP16 = AERIAL_CAMERA_LUT_LAYOUT.fp16Scale;
   const altitudeMeters = Math.max(0, illumination.observer.altitudeMeters);
+  const orbitalSurface = receiver === "surface" && altitudeMeters >= AERIAL_CAMERA_LUT_LAYOUT.surfaceAltitudeMeters;
+  const width = orbitalSurface ? AERIAL_CAMERA_LUT_LAYOUT.surfaceSunColumns : NDIST;
+  const NMU = orbitalSurface ? AERIAL_CAMERA_LUT_LAYOUT.surfaceRows : AERIAL_CAMERA_LUT_LAYOUT.muRows;
   const r0 = RG + altitudeMeters;
   const muH = -Math.sqrt(Math.max(0, 1 - (RG / r0) * (RG / r0)));
   const muSun0 = Math.sin(illumination.sunElevationDeg * DEG_TO_RAD);
   const clusterEnd = altitudeMeters > AERIAL_CAMERA_LUT_LAYOUT.clusterEndAltitudeMeters;
-  const azimuths = clusterEnd ? AERIAL_CAMERA_LUT_LAYOUT.orbitalAzimuths : AERIAL_CAMERA_LUT_LAYOUT.flightAzimuths;
+  const azimuths = orbitalSurface ? AERIAL_CAMERA_LUT_LAYOUT.surfaceDirections
+    : clusterEnd ? AERIAL_CAMERA_LUT_LAYOUT.orbitalAzimuths : AERIAL_CAMERA_LUT_LAYOUT.flightAzimuths;
   const lastAzimuth = azimuths - 1;
   const height = NMU * (1 + 3 * azimuths);
-  const texels = NDIST * height;
+  const texels = width * height;
   const halfData = reuse?.halfData && reuse.halfData.length === texels * 4 ? reuse.halfData : new Uint16Array(texels * 4);
   const floatData = reuse?.floatData && reuse.floatData.length === texels * 4 ? reuse.floatData : new Float32Array(texels * 4);
   const refinement = unitInterval((altitudeMeters - AERIAL_CAMERA_LUT_LAYOUT.clusterEndAltitudeMeters)
@@ -1091,14 +1122,14 @@ export function buildAerialCameraLut(
     directShadowCosine: 0, mie: 0, rayleigh: [0, 0, 0], reaching: [0, 0, 0],
   }));
 
-  const rays = reuse?.rays;
+  const rays = orbitalSurface ? undefined : reuse?.rays;
   const pathsCurrent = rays?.altitudeMeters === altitudeMeters && rays.aerosolOpticalDepth === staticLuts.aerosolOpticalDepth
     && rays.halfData === halfData && rays.floatData === floatData;
   const rows = rays?.steps ?? [];
-  const singleRow = reuse ? null : createSteps();
+  const singleRow = reuse && !orbitalSurface ? null : createSteps();
 
   const writeTexel = (band: number, row: number, col: number, r: number, g: number, b: number): void => {
-    const idx = ((band * NMU + row) * NDIST + col) * 4;
+    const idx = ((band * NMU + row) * width + col) * 4;
     floatData[idx] = r;
     floatData[idx + 1] = g;
     floatData[idx + 2] = b;
@@ -1113,8 +1144,8 @@ export function buildAerialCameraLut(
     if (azimuthBlend < 1 && azimuth > 0 && azimuth < lastAzimuth) {
       // At the resolution transition the interior samples start on the exact
       // endpoint interpolation and approach the physically integrated samples.
-      const first = ((band * NMU + row) * NDIST + col) * 4;
-      const last = first + lastAzimuth * NMU * NDIST * 4;
+      const first = ((band * NMU + row) * width + col) * 4;
+      const last = first + lastAzimuth * NMU * width * 4;
       const fraction = azimuth / lastAzimuth;
       const blend = (c: number): number =>
         azimuthBlend * rgb[c]! * FP16
@@ -1128,12 +1159,13 @@ export function buildAerialCameraLut(
   const transmittance: Rgb = [1, 1, 1];
   const accumRayleigh: Rgb = [0, 0, 0], accumMie: Rgb = [0, 0, 0], accumMultiple: Rgb = [0, 0, 0];
   for (let imu = 0; imu < NMU; imu++) {
-    const mu = cameraLutRowToMu(imu, muH);
+    const surface = orbitalSurface ? orbitalSurfacePath(imu) : null;
+    const mu = surface ? surface.muEnter : cameraLutRowToMu(imu, muH);
     // The two tangent rows share a direction but cover different finite segments.
     const groundRay = imu < AERIAL_CAMERA_LUT_LAYOUT.halfMuRows;
-    const maxLen = aerialRayMaxAirLength(r0, mu, groundRay);
+    const maxLen = surface?.length ?? aerialRayMaxAirLength(r0, mu, groundRay);
     if (!(maxLen > 0)) {
-      for (let col = 0; col < NDIST; col++) {
+      for (let col = 0; col < width; col++) {
         writeTexel(0, imu, col, 1, 1, 1);
         for (let band = 1; band < 1 + 3 * azimuths; band++) writeTexel(band, imu, col, 0, 0, 0);
       }
@@ -1142,16 +1174,16 @@ export function buildAerialCameraLut(
 
     const steps = singleRow ?? (rows[imu] ??= createSteps());
     if (!pathsCurrent) {
-      const seg = clipSegmentToAtmosphere(r0, mu, 0, 0, 1e9);
+      const seg = surface ?? clipSegmentToAtmosphere(r0, mu, 0, 0, 1e9);
       const r = seg.rEnter;
       const hStart = Math.max(0, r - RG);
       const muStart = seg.muEnter;
-      const isDesc = clusterEnd && groundRay;
+      const isDesc = orbitalSurface || (clusterEnd && groundRay);
 
       // Extinction along a zenith ray is identical at every azimuth. Compute the
       // geometry, density and reaching light once, then only integrate each source.
       transmittance.fill(1);
-      writeTexel(0, imu, 0, 1, 1, 1);
+      if (!surface) writeTexel(0, imu, 0, 1, 1, 1);
       let previous = 0;
       for (let id = 1; id < NDIST; id++) {
         const f = id / (NDIST - 1);
@@ -1185,23 +1217,23 @@ export function buildAerialCameraLut(
           step.reaching[c] = transmittance[c]! * (depth > 1e-6 ? (1 - passing) / depth : 1);
           transmittance[c] *= passing;
         }
-        writeTexel(0, imu, id, ...transmittance);
+        if (!surface) writeTexel(0, imu, id, ...transmittance);
+      }
+      if (surface) {
+        for (let col = 0; col < width; col++) writeTexel(0, imu, col, ...transmittance);
       }
     }
 
-    const centre = mu * muSun0;
-    const halfWidth = angularHalfWidth(mu, muSun0);
-    for (let angularPass = 0; angularPass < azimuths; angularPass++) {
-      // Store the two endpoints first so the intermediate grid can refine them.
-      const azimuth = angularPass === 0 ? 0 : angularPass === 1 ? lastAzimuth : angularPass - 1;
-      const nu = centre + halfWidth * (2 * azimuth / lastAzimuth - 1);
+    const integrate = (azimuth: number, nu: number, sunProjection: number, column: number): void => {
       accumRayleigh.fill(0); accumMie.fill(0); accumMultiple.fill(0);
-      writeTexel(1 + azimuth, imu, 0, 0, 0, 0);
-      writeTexel(1 + azimuths + azimuth, imu, 0, 0, 0, 0);
-      writeTexel(1 + 2 * azimuths + azimuth, imu, 0, 0, 0, 0);
+      if (!surface) {
+        writeTexel(1 + azimuth, imu, 0, 0, 0, 0);
+        writeTexel(1 + azimuths + azimuth, imu, 0, 0, 0, 0);
+        writeTexel(1 + 2 * azimuths + azimuth, imu, 0, 0, 0, 0);
+      }
       for (let id = 1; id < NDIST; id++) {
         const step = steps[id - 1]!;
-        const muSunMid = (r0 * muSun0 + step.mid * nu) * step.inverseRadius;
+        const muSunMid = (sunProjection + step.mid * nu) * step.inverseRadius;
         // Enforce full planet shadow analytically before interpolating the solar table.
         if (muSunMid <= step.directShadowCosine) sunT.fill(0);
         else {
@@ -1217,19 +1249,35 @@ export function buildAerialCameraLut(
           accumMie[c] += step.mie * sunT[c]! * reaching;
           accumMultiple[c] += (scattering + step.mie) * psi[c]! * reaching;
         }
-        writeAccumulated(1, azimuth, imu, id, accumRayleigh);
-        writeAccumulated(1 + azimuths, azimuth, imu, id, accumMie);
-        writeAccumulated(1 + 2 * azimuths, azimuth, imu, id, accumMultiple);
+        if (surface && id !== NDIST - 1) continue;
+        const col = surface ? column : id;
+        writeAccumulated(1, azimuth, imu, col, accumRayleigh);
+        writeAccumulated(1 + azimuths, azimuth, imu, col, accumMie);
+        writeAccumulated(1 + 2 * azimuths, azimuth, imu, col, accumMultiple);
+      }
+    };
+    for (let pass = 0; pass < azimuths; pass++) {
+      if (surface) {
+        const nu = 2 * pass / lastAzimuth - 1;
+        for (let col = 0; col < width; col++) {
+          integrate(pass, nu, surface.radius * surfaceSunCosine(col), col);
+        }
+      } else {
+        // Store both endpoints before refining the intermediate samples.
+        const azimuth = pass === 0 ? 0 : pass === 1 ? lastAzimuth : pass - 1;
+        const nu = mu * muSun0 + angularHalfWidth(mu, muSun0) * (2 * azimuth / lastAzimuth - 1);
+        integrate(azimuth, nu, r0 * muSun0, 0);
       }
     }
   }
 
-  if (reuse && !pathsCurrent) {
+  if (reuse && !orbitalSurface && !pathsCurrent) {
     reuse.rays = { altitudeMeters, aerosolOpticalDepth: staticLuts.aerosolOpticalDepth, halfData, floatData, steps: rows };
   }
   return {
-    width: NDIST,
+    width,
     height,
+    orbitalSurface,
     altitudeMeters,
     r0,
     muH,
@@ -1255,6 +1303,19 @@ export function sampleAerialCameraLut(
   let muC = Math.min(1, Math.max(-1, mu));
   const nuC = Math.min(1, Math.max(-1, nu));
   const muSun = Math.sin((illumination.sunElevationDeg ?? lut.sunElevationDeg) * DEG_TO_RAD);
+  if (lut.orbitalSurface) {
+    const impact = liveRadiusMeters * Math.sqrt((1 - muC) * (1 + muC));
+    if (distanceMeters <= 1e-3 || muC >= 0 || impact >= RT) {
+      return { transmittance: [1, 1, 1], inScatterLuminance: [0, 0, 0] };
+    }
+    const along = Math.sqrt(Math.max(0, (RG - impact) * (RG + impact)));
+    const q = (liveRadiusMeters * (muSun - muC * nuC) - along * nuC) / Math.max(RG, impact);
+    const col = unitInterval(0.5 + 0.6 * q / (0.2 + Math.abs(q))) * (lut.width - 1);
+    const { surfaceTangentRow: tangent, surfaceRows, surfaceDirections } = AERIAL_CAMERA_LUT_LAYOUT;
+    const row = tangent * (1 - Math.sqrt(along / RG))
+      + (surfaceRows - 1 - tangent) * Math.sqrt(Math.max(0, impact - RG) / ATMOSPHERE.thicknessMeters);
+    return readAerialBands(lut, illumination, nuC, col, row, 0.5 + 0.5 * nuC, surfaceDirections, surfaceRows, 0, surfaceRows - 1);
+  }
   const width = angularHalfWidth(muC, muSun);
   const azimuthFraction = unitInterval(0.5 + 0.5 * (nuC - muC * muSun) / Math.max(width, 1e-6));
   const orbit = unitInterval((liveRadiusMeters - RT) / 200_000);
@@ -1282,16 +1343,24 @@ export function sampleAerialCameraLut(
   const rowF = isBelow ? tMu * (HALF - 1) : HALF + tMu * (HALF - 1);
   const minRow = isBelow ? 0 : HALF;
   const maxRow = isBelow ? HALF - 1 : NMU - 1;
-  const y0 = Math.min(maxRow, Math.max(minRow, Math.floor(rowF)));
-  const y1 = Math.min(maxRow, y0 + 1);
-  const wy = rowF - y0;
-
   const isDesc = lut.clusterEnd && isBelow;
   // Orbit sees a continuous reference surface independent of chord-depth
   // errors on the visible coarse terrain tiles, while nearer flight uses real depth.
   const frac = unitInterval((seg.length / maxLen) * (1 - orbitBlend) + (isBelow ? 1 : 0.5) * orbitBlend);
   const uDist = isDesc ? 1 - Math.sqrt(Math.max(0, 1 - frac)) : frac;
   const colF = uDist * (NDIST - 1);
+  const azimuths = lut.clusterEnd ? AERIAL_CAMERA_LUT_LAYOUT.orbitalAzimuths : AERIAL_CAMERA_LUT_LAYOUT.flightAzimuths;
+  return readAerialBands(lut, illumination, nuC, colF, rowF, azimuthFraction, azimuths, NMU, minRow, maxRow);
+}
+
+function readAerialBands(
+  lut: AerialCameraLut, illumination: Pick<SkyIllumination, "solarIlluminanceLux">, nuC: number,
+  colF: number, rowF: number, azimuthFraction: number, azimuths: number, NMU: number, minRow: number, maxRow: number,
+): AerialPerspectiveSample {
+  const NDIST = lut.width;
+  const y0 = Math.min(maxRow, Math.max(minRow, Math.floor(rowF)));
+  const y1 = Math.min(maxRow, y0 + 1);
+  const wy = rowF - y0;
   const x0 = Math.min(NDIST - 2, Math.max(0, Math.floor(colF)));
   const x1 = x0 + 1;
   const wx = colF - x0;
@@ -1314,7 +1383,6 @@ export function sampleAerialCameraLut(
   const rNeg: Rgb = [0, 0, 0], rPos: Rgb = [0, 0, 0];
   const mNeg: Rgb = [0, 0, 0], mPos: Rgb = [0, 0, 0];
   const msNeg: Rgb = [0, 0, 0], msPos: Rgb = [0, 0, 0];
-  const azimuths = lut.clusterEnd ? AERIAL_CAMERA_LUT_LAYOUT.orbitalAzimuths : AERIAL_CAMERA_LUT_LAYOUT.flightAzimuths;
   const azimuth = azimuthFraction * (azimuths - 1);
   const lo = Math.min(azimuths - 2, Math.floor(azimuth));
   const hi = lo + 1;

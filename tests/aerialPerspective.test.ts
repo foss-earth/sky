@@ -96,6 +96,53 @@ function groundHitDistance(altitudeMeters: number, mu: number): number {
 }
 
 describe("aerialPerspective", () => {
+  it("resolves twilight across the Atlantic without camera-centred wedges of sunlight", () => {
+    const { illum } = illuminationAt(AFTERNOON_UTC, 5_788_775);
+    const lut = buildAerialCameraLut(buildAerialStaticLuts(atmosphere), illum, undefined, undefined, "surface");
+    expect([lut.width, lut.height, lut.gpuBytes]).toEqual([64, 768, 384 * 1024]);
+    const radius = ATMOSPHERE.planetRadiusMeters;
+    // Two orbits over Brazil and a tilted view, all sampled from one texture.
+    for (const [altitudeMeters, sunElevationDeg] of [[5_788_775, -23.504], [5_788_634, -9.869], [4_661_665, 16.053]]) {
+      const state = { ...illum, observer: { ...illum.observer, altitudeMeters }, sunElevationDeg, solarIlluminanceLux: 100_000 };
+      const r = radius + altitudeMeters;
+      const muSun = Math.sin(sunElevationDeg * DEG_TO_RAD);
+      let samples = 0, totalError = 0, maxDark = 0;
+      for (const impact of [0.35, 0.45, 0.55, 0.65, 0.8, 0.9, 0.95, 0.99, 0.997, 0.9999]) {
+        const mu = -Math.sqrt(1 - (radius * impact / r) ** 2);
+        const distance = groundHitDistance(altitudeMeters, mu);
+        for (let k = -24; k <= 24; k++) {
+          // Choose a local Sun elevation, then recover a physically visible scattering direction.
+          const q = k / 100;
+          const nu = (radius * q - r * muSun) / distance;
+          if (Math.abs(nu - mu * muSun) > Math.sqrt((1 - mu * mu) * (1 - muSun * muSun))) continue;
+          const reference = aerialPerspectiveRayReference(atmosphere, state, mu, nu, distance, 256);
+          const result = sampleAerialCameraLut(lut, state, mu, nu, distance, r, true);
+          const value = luminance(result.inScatterLuminance);
+          totalError += Math.abs(value - luminance(reference.inScatterLuminance));
+          if (q < -0.15 && impact <= 0.99) maxDark = Math.max(maxDark, value);
+          samples++;
+        }
+      }
+      expect(samples).toBeGreaterThan(300);
+      expect(totalError / samples).toBeLessThan(5); // cd/m², formerly 76–98
+      expect(maxDark).toBeLessThan(1);
+    }
+  });
+
+  it("joins the orbital surface and limb at one tangent and ignores terrain chord errors", () => {
+    const { illum } = illuminationAt(AFTERNOON_UTC, 5_800_000);
+    const lut = buildAerialCameraLut(buildAerialStaticLuts(atmosphere), illum, undefined, undefined, "surface");
+    const mu = lut.muH - 0.02;
+    const d = groundHitDistance(illum.observer.altitudeMeters, mu);
+    expect(sampleAerialCameraLut(lut, illum, mu, 0.1, d - 6_000)).toEqual(sampleAerialCameraLut(lut, illum, mu, 0.1, d + 6_000));
+    const below = sampleAerialCameraLut(lut, illum, lut.muH - 1e-12, 0.1, -lut.r0 * lut.muH);
+    const above = sampleAerialCameraLut(lut, illum, lut.muH + 1e-12, 0.1, -lut.r0 * lut.muH);
+    expect(Math.abs(luminance(below.inScatterLuminance) / luminance(above.inScatterLuminance) - 1)).toBeLessThan(0.001);
+    expect(sampleAerialCameraLut(lut, illum, 0.1, 0.1, 100_000)).toEqual({
+      transmittance: [1, 1, 1], inScatterLuminance: [0, 0, 0],
+    });
+  });
+
   it("uses both finite paths at the orbital tangent", () => {
     const r0 = ATMOSPHERE.planetRadiusMeters + 8_637_000;
     const mu = horizonMu(8_637_000);

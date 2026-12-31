@@ -1,4 +1,8 @@
-import { Constants, RawTexture, Texture, type InternalTexture, type Scene } from "@babylonjs/core";
+import { Constants } from "@babylonjs/core/Engines/constants.js";
+import type { InternalTexture } from "@babylonjs/core/Materials/Textures/internalTexture.js";
+import { RawTexture } from "@babylonjs/core/Materials/Textures/rawTexture.js";
+import { Texture } from "@babylonjs/core/Materials/Textures/texture.js";
+import type { Scene } from "@babylonjs/core/scene.js";
 import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { isNumberRange } from "@g-ai/tabs-ui/settings";
 import {

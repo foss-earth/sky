@@ -1,27 +1,22 @@
-import {
-  Camera,
-  Color3,
-  Color4,
-  Constants,
-  DirectionalLight,
-  HemisphericLight,
-  MaterialDefines,
-  MaterialPluginBase,
-  Matrix,
-  Mesh,
-  Quaternion,
-  RawTexture,
-  ShaderLanguage,
-  StandardMaterial,
-  Texture,
-  Vector3,
-  VertexBuffer,
-  type AbstractEngine,
-  type AbstractMesh,
-  type Scene,
-  type SubMesh,
-  type UniformBuffer,
-} from "@babylonjs/core";
+import { VertexBuffer } from "@babylonjs/core/Buffers/buffer.js";
+import { Camera } from "@babylonjs/core/Cameras/camera.js";
+import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine.js";
+import { Constants } from "@babylonjs/core/Engines/constants.js";
+import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight.js";
+import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight.js";
+import { RawTexture } from "@babylonjs/core/Materials/Textures/rawTexture.js";
+import { Texture } from "@babylonjs/core/Materials/Textures/texture.js";
+import { MaterialDefines } from "@babylonjs/core/Materials/materialDefines.js";
+import { MaterialPluginBase } from "@babylonjs/core/Materials/materialPluginBase.js";
+import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage.js";
+import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial.js";
+import type { UniformBuffer } from "@babylonjs/core/Materials/uniformBuffer.js";
+import { Color3, Color4 } from "@babylonjs/core/Maths/math.color.js";
+import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector.js";
+import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh.js";
+import { Mesh } from "@babylonjs/core/Meshes/mesh.js";
+import type { SubMesh } from "@babylonjs/core/Meshes/subMesh.js";
+import type { Scene } from "@babylonjs/core/scene.js";
 import { DOME_RADIUS_METERS, SkyDomeDepth } from "./skyDepth.js";
 import { createSunPaths } from "./createSunPaths.js";
 import type { SkyTimeControl, SkyTimePreview } from "../time.js";
@@ -1178,6 +1173,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     }
     const altMeters = Math.max(0, state.observer.altitudeMeters);
     const clusterEnd = altMeters > AERIAL_CAMERA_LUT_LAYOUT.clusterEndAltitudeMeters;
+    const orbitalSurface = altMeters >= AERIAL_CAMERA_LUT_LAYOUT.surfaceAltitudeMeters;
     const atmosphereChanged = !aerialGpu || aerialGpu.key !== atmosphereKey;
     const staticLuts = atmosphereChanged ? buildAerialStaticLuts(atmosphere, clock) : aerialGpu!.staticLuts;
     const prevLut = aerialGpu?.cameraLut ?? null;
@@ -1186,15 +1182,20 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     const cameraLutStale = atmosphereChanged
       || !prevLut
       || prevLut.clusterEnd !== clusterEnd
-      || Math.abs(state.sunElevationDeg - prevLut.sunElevationDeg) > 0.25
-      || (!bothVacuum && Math.abs(altMeters - prevLut.altitudeMeters) > altThreshold);
+      || Boolean(prevLut.orbitalSurface) !== orbitalSurface
+      || (!orbitalSurface && (
+        Math.abs(state.sunElevationDeg - prevLut.sunElevationDeg) > 0.25
+        || (!bothVacuum && Math.abs(altMeters - prevLut.altitudeMeters) > altThreshold)
+      ));
     if (cameraLutStale) {
       const reuseFlight = aerialGpu?.reuseFlight ?? {};
       const reuseOrbit = aerialGpu?.reuseOrbit ?? {};
-      const reuse = clusterEnd ? reuseOrbit : reuseFlight;
-      const cameraLut = buildAerialCameraLut(staticLuts, state, clock, reuse);
-      reuse.halfData = cameraLut.halfData;
-      reuse.floatData = cameraLut.floatData;
+      const reuse = orbitalSurface ? undefined : clusterEnd ? reuseOrbit : reuseFlight;
+      const cameraLut = buildAerialCameraLut(staticLuts, state, clock, reuse, "surface");
+      if (reuse) {
+        reuse.halfData = cameraLut.halfData;
+        reuse.floatData = cameraLut.floatData;
+      }
       const buildMs = (atmosphereChanged ? staticLuts.buildMs : 0) + cameraLut.buildMs;
       if (aerialGpu && aerialGpu.cameraLut.height === cameraLut.height && aerialGpu.cameraLut.width === cameraLut.width) {
         aerialGpu.lutTexture.update(cameraLut.halfData);
@@ -1242,7 +1243,7 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
       lut.r0,
       lut.muH,
       (state.solarIlluminanceLux * scale) / AERIAL_CAMERA_LUT_LAYOUT.fp16Scale,
-      lut.clusterEnd ? 1 : 0,
+      lut.orbitalSurface ? 2 : lut.clusterEnd ? 1 : 0,
     ];
     activeTerrainAerial = {
       lutTexture: aerialGpu!.lutTexture,
