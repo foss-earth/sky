@@ -206,6 +206,7 @@ export function createNightLights(options: NightLightsOptions): NightLights {
     texture.name = "night-lights";
     texture.wrapU = Texture.WRAP_ADDRESSMODE;
     texture.wrapV = Texture.WRAP_ADDRESSMODE;
+    texture.anisotropicFilteringLevel = 1;
     slots = new Array<string | null>(tiles * tiles).fill(null);
     return texture;
   }

@@ -216,9 +216,10 @@ describe("Sky host/runtime lifecycle", () => {
     Object.defineProperty(h.scene.getEngine(), "isWebGPU", { value: true, configurable: true });
     h.sky.update();
     const flightEnv = h.sky.getEnvironment()!;
-    const flightAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { update: (d: unknown) => void; dispose: () => void }; params: readonly number[] } | null }).aerial!;
+    const flightAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { anisotropicFilteringLevel: number; update: (d: unknown) => void; dispose: () => void }; params: readonly number[] } | null }).aerial!;
     expect(flightEnv.aerialPerspective.status).toBe("ready");
     expect(flightEnv.aerialPerspective.gpuBytes).toBe(112 * 1024);
+    expect(flightAerial.lutTexture.anisotropicFilteringLevel).toBe(1);
     expect(flightAerial.params[0]).toBeCloseTo(6_371_000 + 1_500, 0);
     expect(flightAerial.params[3]).toBe(0);
     const updateFlightSpy = vi.spyOn(flightAerial.lutTexture, "update");
@@ -239,8 +240,9 @@ describe("Sky host/runtime lifecycle", () => {
     altMeters = 400_000;
     h.sky.update();
     const orbitEnv = h.sky.getEnvironment()!;
-    const orbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { update: (d: unknown) => void }; params: readonly number[]; eyeRadiusMeters?: number } | null }).aerial!;
+    const orbitAerial = (h.setLighting.mock.calls.at(-1)![0] as { aerial?: { lutTexture: { anisotropicFilteringLevel: number; update: (d: unknown) => void }; params: readonly number[]; eyeRadiusMeters?: number } | null }).aerial!;
     expect(orbitEnv.aerialPerspective.gpuBytes).toBe(448 * 1024);
+    expect(orbitAerial.lutTexture.anisotropicFilteringLevel).toBe(1);
     expect(orbitAerial.params[3]).toBe(1);
     const updateOrbitSpy = vi.spyOn(orbitAerial.lutTexture, "update");
 

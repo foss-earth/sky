@@ -744,6 +744,10 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
     const pattern = meterPattern();
     const headroom = readNumber("sky.exposure.highlightHeadroom", 3.8);
     const reading = evaluateHistogramMeter(bins, frameEvBase, { highlightHeadroom: headroom });
+    // Opaque UI can cover the entire spot meter (or the entire viewport).
+    // Keep the previous reading until the next sample sees the world again.
+    // A real dark sky still has weight in bin zero.
+    if (reading.totalWeight === 0) return;
     latestGpuReading = { ...reading, frameEvBase, pattern, headroom, poseEpoch };
     if (settings.get("sky.exposure.mode") !== "fixed") {
       const targetEv = adaptExposureTarget(reading.meteredEv100, readNumber("sky.exposure.adaptation", 0.75), meterRangeValue());
@@ -1214,6 +1218,9 @@ export function createSkyRuntime(options: SkyRuntimeOptions): SkyRuntime {
         lutTexture.name = "skyAerialPerspectiveLut";
         lutTexture.wrapU = Texture.CLAMP_ADDRESSMODE;
         lutTexture.wrapV = Texture.CLAMP_ADDRESSMODE;
+        // Packed LUT bands jump discontinuously across azimuth/horizon boundaries;
+        // Babylon's default anisotropy (4) would smear taps across adjacent bands in WebGL.
+        lutTexture.anisotropicFilteringLevel = 1;
         aerialGpu = {
           key: atmosphereKey,
           staticLuts,
